@@ -1,0 +1,13 @@
+# Phase 2 — Deep Research 参数（general-writer，轻量模式）
+topic: "定量药理学工作台全部自研技术方案——药理学软件生态、监管合规框架与CDISC数据标准"
+tools: ["web_search"]
+scope: "web"
+max_loops: 1
+min_facts_required: 5
+gap_check_strict: "relaxed"
+search_dimensions:
+  - "药理学软件生态（NONMEM/nlmixr/Monolix/Pumas/Phoenix NLME）与自研依据"
+  - "监管合规框架（21 CFR Part 11 / EU GMP Annex 11 / GAMP 5 / NMPA 数据管理规范）"
+  - "CDISC 数据标准现状（SDTM v2.1 / ADaM v2.2 / SEND / Define-XML 2.1 / XPT v5）"
+tier_priority: []
+snapshot_path: "research/定量药理学工作台设计方案_research.md"

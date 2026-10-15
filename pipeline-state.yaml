@@ -1,0 +1,112 @@
+schema_version: 1
+request_id: ee8656b1-1ba7-4594-a748-5b72531b4c36
+created_at: 2026-10-16T01:36:30+08:00
+updated_at: 2026-10-16T03:43:30+08:00
+
+entry_type: full_pipeline
+stage_chain: [1, 2, 3]
+
+output_docx_path: C:\Users\Administrator\WorkBuddy AI\2026-10-16-00-30-41\output\ee8656b1-1ba7-4594-a748-5b72531b4c36\stage3\定量药理学工作台设计方案（全部自研技术方案）V2.0.docx
+output_docx_user_specified: false
+
+current_stage: 3
+
+stages:
+  stage_0:
+    status: completed
+    completed_at: 2026-10-16T01:36:30+08:00
+    decision: full_pipeline
+  stage_1:
+    status: completed
+    started_at: 2026-10-16T01:39:11+08:00
+    completed_at: 2026-10-16T01:47:10+08:00
+    output_path: "stage1/final_draft.md"
+    genre: "general"
+    expert_used: "general-writer"
+    route_tag: "general_writing"
+    critic_decision: null
+  stage_1_v2_deepened:
+    status: completed
+    started_at: 2026-10-16T02:00:00+08:00
+    completed_at: 2026-10-16T02:55:00+08:00
+    output_path: "stage1/final_draft_v2.md"
+    note: "专业文档生成团队深化（主理人编排 + doc-generator 11 任务单元并行深化 + doc-auditor 两轮审核 REVISE→PASS）；46 H3→236 H4；新增 10.3 待完善事项与 10.4 免责声明；9 处标题相邻导语补齐（html-review TQ-03 归零）"
+    docx_output: "stage3/定量药理学工作台设计方案（全部自研技术方案）V2.0.docx"
+  stage_2:
+    status: completed
+    started_at: 2026-10-16T01:47:10+08:00
+    completed_at: 2026-10-16T01:55:54+08:00
+    route: "html"
+    html_sub: "template"
+    output_path: "stage2/formatted-business-modern.html"
+    output_format: "html"
+    skills_invoked: [design-token, doc-typeset, html-review]
+    design_tokens_path: "stage2/design_tokens.json"
+    fallback: false
+    fallback_reason: null
+  stage_2_v2:
+    status: completed
+    started_at: 2026-10-16T02:56:00+08:00
+    completed_at: 2026-10-16T03:00:00+08:00
+    route: "html"
+    html_sub: "template"
+    output_path: "stage2/formatted-business-modern-v2.html"
+    output_format: "html"
+    skills_invoked: [html-review]
+    generator: "scripts/gen_html_v2.py（程序化生成：CSS 复用 V1.0 模板零漂移 + Markdown 唯一事实源）"
+    html_review_score: 100
+    fallback: false
+    fallback_reason: null
+  stage_3:
+    status: completed
+    started_at: 2026-10-16T01:57:00+08:00
+    completed_at: 2026-10-16T02:01:10+08:00
+    executor: "doc-converter"
+    input_format: "html"
+    output_path: "C:\\Users\\Administrator\\WorkBuddy AI\\2026-10-16-00-30-41\\output\\ee8656b1-1ba7-4594-a748-5b72531b4c36\\stage3\\定量药理学工作台设计方案（全部自研技术方案）.docx"
+    skill_used: ["html-to-docx"]
+    present_files_opened: true
+    fallback: false
+    fallback_reason: null
+  stage_3_v2:
+    status: completed
+    started_at: 2026-10-16T03:01:00+08:00
+    completed_at: 2026-10-16T03:04:00+08:00
+    executor: "doc-converter"
+    input_format: "html"
+    output_path: "C:\\Users\\Administrator\\WorkBuddy AI\\2026-10-16-00-30-41\\output\\ee8656b1-1ba7-4594-a748-5b72531b4c36\\stage3\\定量药理学工作台设计方案（全部自研技术方案）V2.0.docx"
+    skill_used: ["html-to-docx"]
+    present_files_opened: true
+    fallback: false
+    fallback_reason: null
+    env_note: "venv 依赖曾被清空（仅剩 _virtualenv 引导文件）；pypi.org 直连超时，改清华镜像重装 19 包后转换成功。非致命降级：divider linear-gradient 被忽略（结构与文字完整）"
+  deliverable_wbs_xlsx:
+    status: completed
+    started_at: 2026-10-16T03:08:00+08:00
+    completed_at: 2026-10-16T03:23:00+08:00
+    executor: "sheetagent excel-generation"
+    input_format: "markdown（V2.0 设计方案第 8/9 章）"
+    output_path: "C:\\Users\\Administrator\\WorkBuddy AI\\2026-10-16-00-30-41\\output\\ee8656b1-1ba7-4594-a748-5b72531b4c36\\定量药理学工作台实施工作计划_P1-P4拆分_融入AI能力.xlsx"
+    skill_used: ["tencent-docs-sheet-generation"]
+    present_files_opened: true
+    fallback: false
+    fallback_reason: null
+    note: "8 sheet：总览/WBS任务总表(101 任务,42 列含 M1–M24 甘特)/AI能力规划(14)/里程碑与验收(5)/波次交付物(28)/团队分工矩阵(41 人)/风险与应对(16)/编制说明。AI 融入 14 能力/18 任务/4 专项风险，对齐全部自研约束。工期与 KPI 共 127 公式经 recalc.py 第二层 formulas 引擎注入缓存值（0 错误）；结构校验 8 项全过"
+  deliverable_wbs_xlsx_v2:
+    status: completed
+    started_at: 2026-10-16T03:40:00+08:00
+    completed_at: 2026-10-16T03:43:00+08:00
+    executor: "sheetagent excel-generation（增量追加）"
+    input_format: "markdown（V2.0 设计 ch3.2/6.4.1/7.1.2/8.1/8.3.4）+ 会话讨论结论"
+    output_path: "C:\\Users\\Administrator\\WorkBuddy AI\\2026-10-16-00-30-41\\output\\ee8656b1-1ba7-4594-a748-5b72531b4c36\\定量药理学工作台实施工作计划_P1-P4拆分_融入AI能力.xlsx"
+    skill_used: ["tencent-docs-sheet-generation"]
+    present_files_opened: true
+    fallback: false
+    fallback_reason: null
+    note: "增补 3 张 sheet 至 11 张：AI-引擎融合（8 条：已规划 3 + 扩展建议 5）/资源需求（17 条建议值）/数据来源（11 条）。总览新增第四节补充 KPI（前缀通配计数，合计 36）。131 公式 0 错误；校验 8 项全过。脚本 append_sheets.py + verify_append.py"
+
+consistency_check:
+  output_files_exist: true
+  stage_chain_complete: true
+  last_checked_at: 2026-10-16T03:43:30+08:00
+  errors: []
