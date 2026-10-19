@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Button, InlineNotification, Tag, TextInput } from "@carbon/react";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 写操作：数据集锁库 + 双签（DAT-01 / QG2）
 // 这是控制台里第一个会改数据的动作。签名四要素在提交前就摆明：
@@ -28,7 +28,7 @@ export default function LockDataset({ datasetRef, onLocked }) {
         `/api/v1/dat/datasets/${encodeURIComponent(code)}/lock`,
         {
           method: "POST",
-          headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             version: Number(version || 1),
             signatures: { 数据管理员: reviewer.trim(), 项目负责人: approver.trim() },

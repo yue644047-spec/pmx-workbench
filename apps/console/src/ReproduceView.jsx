@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Button, InlineNotification, Tag, TextArea } from "@carbon/react";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 论文复现智能体：粘贴论文文本 → 规则抽取 / LLM 增强抽取 → 看字段、缺失、冲突
 // 界面只展示服务端结果；缺失与冲突一律显示，不隐藏。
@@ -24,7 +24,7 @@ export default function ReproduceView({ projectId }) {
       const url = useLlm ? "/api/v1/ai/reproduce/extract-llm" : "/api/v1/ai/reproduce/extract";
       const res = await fetch(url, {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ text, project_id: projectId }),
       });
       const body = await res.json();

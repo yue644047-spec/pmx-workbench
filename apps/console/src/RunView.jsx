@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { InlineLoading, InlineNotification, Tag } from "@carbon/react";
 import { friendlyError, friendlyDetail } from "./messages.js";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 运行列表 + GOF 诊断图。
 // 图用内联 SVG 画（不引图表库）：点数少、样式可控、不增加包体。
@@ -46,7 +46,7 @@ export default function RunView({ projectId }) {
   useEffect(() => {
     if (!projectId) return;
     fetch(`/api/v1/run/runs?project_id=${encodeURIComponent(projectId)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(`${body.code || res.status}：${friendlyDetail(body.detail) || res.statusText}`);
@@ -62,7 +62,7 @@ export default function RunView({ projectId }) {
   useEffect(() => {
     if (!current) return;
     fetch(`/api/v1/run/tasks/${encodeURIComponent(current)}/diagnostics`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);

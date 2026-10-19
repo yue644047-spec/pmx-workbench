@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Button, InlineLoading, InlineNotification, Tag, TextArea } from "@carbon/react";
 import { friendlyError, friendlyDetail } from "./messages.js";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 模型库 + 控制流编辑器。
 // 专业软件里模型是"可读可改的文本"（NONMEM 的 .ctl），不是一堆表单字段。
@@ -16,7 +16,7 @@ export default function ModelView({ projectId }) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
-  const auth = { "X-User-Id": DEV_USER };
+  const auth = authHeaders();
   const jsonAuth = { ...auth, "Content-Type": "application/json" };
 
   const loadLibrary = async () => {

@@ -17,8 +17,8 @@ import { friendlyError, friendlyDetail } from "./messages.js";
 import { ArrowUp, ArrowDown } from "@carbon/icons-react";
 import LockDataset from "./LockDataset.jsx";
 import ImportPanel from "./ImportPanel.jsx";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 第二屏：数据集预览与血缘（DAT-02 / DAT-04）
 // 只读：预览走采样接口，血缘正查/倒查各一次；写操作不在本屏。
@@ -31,7 +31,7 @@ export default function DatasetView({ projectId }) {
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
 
-  const auth = { "X-User-Id": DEV_USER };
+  const auth = authHeaders();
 
   const refreshList = useCallback(() => {
     if (!projectId) return;

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { InlineLoading, InlineNotification, Tag } from "@carbon/react";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 const STATE_TAG = {
   已放行: "green",
@@ -23,7 +23,7 @@ export default function QualityView({ projectId }) {
   useEffect(() => {
     if (!projectId) return;
     fetch(`/api/v1/gov/quality/records?project_id=${encodeURIComponent(projectId)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);

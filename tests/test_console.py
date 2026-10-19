@@ -92,11 +92,18 @@ def test_前端不引入外部运行时而调接口():
     assert 'fetch(`/api/v1/console/overview' in app        # 只走同源相对路径
 
 
-def test_演示身份是临时代码且有标注():
-    """DEV 用 X-User-Id 模拟身份；生产由网关注入，这点必须在代码里写明。"""
+def test_身份不再写死在视图里():
+    """以前每个视图都写 `const DEV_USER = "admin"`，登录成 u-dm 也会被当成 admin。
+
+    现在身份统一由 auth.js 的 fetch 封装注入（有令牌带 Authorization，
+    并删掉调用方误加的自报头）；视图只从 api.js 拿 authHeaders()。
+    """
     app = (CONSOLE / "src" / "App.jsx").read_text(encoding="utf-8")
-    assert "DEV_USER" in app
-    assert "生产由网关注入" in app or "生产构建不得保留" in app
+    assert "DEV_USER" not in app
+    assert "authHeaders" in app
+    auth = (CONSOLE / "src" / "auth.js").read_text(encoding="utf-8")
+    assert "Authorization" in auth
+    assert 'headers.delete("X-User-Id")' in auth
 
 
 # ---------------- 第三屏数据源：模型与报告列表 ----------------

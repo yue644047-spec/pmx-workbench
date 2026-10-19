@@ -29,10 +29,10 @@ import ModelView from "./ModelView.jsx";
 import LoginView from "./LoginView.jsx";
 import TeamStrip from "./TeamStrip.jsx";
 import { clearSession, getToken, getUserId } from "./auth.js";
+import { authHeaders } from "./api.js";
 
-// DEV 只读身份：生产由网关注入身份与 trace_id，本地用 X-User-Id 模拟。
-// 这一行是**临时凭据**，仅用于本地开发；生产构建不得保留（见 docs/前端设计说明.md 第 9 节）。
-const DEV_USER = "admin";
+// 身份不再写死在任何视图里：请求头由 api.js 的 authHeaders() 统一给出，
+// 真正的凭据由 auth.js 的 fetch 封装注入（有令牌带 Authorization，并删掉 X-User-Id）。
 
 const STATE_STYLE = {
   已放行: { tag: "green", Icon: CheckmarkFilled, label: "已放行" },
@@ -73,9 +73,12 @@ export default function App() {
   const [teamMeta, setTeamMeta] = useState(null);
 
   useEffect(() => {
+    // 没登录就别发：以前每个请求都自带 X-User-Id，所以登录前发也能成功，
+    // 把「未登录就请求」这个 bug 一直遮着；改走令牌后它会变成一条 401 横幅（P0-5）。
+    if (!loggedIn) return;
     const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     setLoading(true);
-    fetch(`/api/v1/console/overview${query}`, { headers: { "X-User-Id": DEV_USER } })
+    fetch(`/api/v1/console/overview${query}`, { headers: authHeaders() })
       .then(async (res) => {
         if (!res.ok) {
           const problem = await res.json().catch(() => ({}));
@@ -89,12 +92,12 @@ export default function App() {
       })
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
-  }, [projectId]);
+  }, [loggedIn, projectId]);
 
   useEffect(() => {
     if (!overview?.project) return;
     fetch(`/api/v1/console/inbox?project_id=${encodeURIComponent(overview.project)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);
@@ -124,7 +127,7 @@ export default function App() {
   useEffect(() => {
     if (!overview?.project) return;
     fetch(`/api/v1/console/next-steps?project_id=${encodeURIComponent(overview.project)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);
@@ -138,7 +141,7 @@ export default function App() {
   useEffect(() => {
     if (!overview?.project) { setTeam([]); setTeamMeta(null); return; }
     fetch(`/api/v1/console/team?project_id=${encodeURIComponent(overview.project)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);
@@ -157,11 +160,11 @@ export default function App() {
     const name = window.prompt("项目名称（例如 某创新药 I 期）");
     if (!name) return;
     // 负责人 = 当前登录的人。写死 admin 会让 u-dm 建的项目归到别人名下（P0-5）
-    const currentUser = getUserId() || DEV_USER;
+    const currentUser = getUserId();
     try {
       const res = await fetch("/api/v1/prj/projects", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ code, name, indication: "", region: "NMPA",
                                data_class: "受控", owner_id: currentUser,
                                compliance_owner_id: "compliance.officer" }),
@@ -177,7 +180,7 @@ export default function App() {
   useEffect(() => {
     // 只在「概览」页需要这份环境信息；别的角色看不到概览时不该发这个请求（会 403 刷控制台）
     if (tab !== "chain") return;
-    fetch("/api/v1/system/database", { headers: { "X-User-Id": DEV_USER } })
+    fetch("/api/v1/system/database", { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);

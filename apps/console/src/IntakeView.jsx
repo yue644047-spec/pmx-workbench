@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Button, InlineNotification, Tag, TextArea, TextInput } from "@carbon/react";
 import { friendlyError, friendlyDetail } from "./messages.js";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 「开始」：人只做三件事 —— 上传、回答、决策。
 // 页面永远只推进一步：先给系统看文档 → 它说自己理解到什么 → 一次问一个问题 → 最后给执行计划。
@@ -22,7 +22,7 @@ export default function IntakeView({ projectId, onGoTo }) {
   const post = async (url, payload) => {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload),
     });
     const body = await res.json();
@@ -86,7 +86,7 @@ export default function IntakeView({ projectId, onGoTo }) {
   useEffect(() => {
     if (!projectId) return;
     fetch(`/api/v1/console/next-steps?project_id=${encodeURIComponent(projectId)}`,
-          { headers: { "X-User-Id": DEV_USER } })
+          { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(body.detail || res.statusText);

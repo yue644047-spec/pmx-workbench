@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import { Button, InlineNotification, Tag, TextArea, TextInput } from "@carbon/react";
 import { friendlyError, friendlyDetail } from "./messages.js";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 // 写流程：粘贴/选择 CSV → 上传导入 → 登记 L0 → 质量校验
 // 每一步的错误都原样显示（业务拒绝 409 带原因），不吞错、不假装成功。
@@ -57,7 +57,7 @@ export default function ImportPanel({ projectId, onRegistered }) {
       const base64 = toBase64(csv);
       const imported = await call("/api/v1/ext/imports/upload", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ project_id: projectId, filename: `${datasetCode}.csv`,
                                content_base64: base64, kind: "csv" }),
       });
@@ -66,7 +66,7 @@ export default function ImportPanel({ projectId, onRegistered }) {
       // 2) 登记 L0
       const registered = await call("/api/v1/dat/datasets", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ dataset_code: datasetCode, project_id: projectId, layer: "L0",
                                domain: "RAW", source_object_key: imported.data.object_key }),
       });
@@ -76,14 +76,14 @@ export default function ImportPanel({ projectId, onRegistered }) {
       const [code, version] = registered.data.dataset.split("@");
       const preview = await call(`/api/v1/dat/datasets/${code}/preview`, {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         // allow_unlocked：刚登记的数据集尚未锁库，预览需显式允许未冻结版本
         body: JSON.stringify({ project_id: projectId, version: Number(version || 1),
                                allow_unlocked: true }),
       });
       const qc = await call("/api/v1/ext/qc", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ project_id: projectId, dataset_code: datasetCode,
                                rows: preview.data.rows,
                                spec: { required: ["USUBJID", "TIME", "CONC"] } }),

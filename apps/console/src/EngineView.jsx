@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { authHeaders } from "./api.js";
 import {
   Button,
   InlineLoading,
@@ -7,7 +8,6 @@ import {
   TextArea,
 } from "@carbon/react";
 
-const DEV_USER = "admin";
 
 // 第五屏：引擎目录与任务提交（P1-1.5.1）
 // 只读目录 + 一次调度调用；调度会写审计，不在本屏做任何数据修改。
@@ -20,7 +20,7 @@ export default function EngineView() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    fetch("/api/v1/engine/catalog", { headers: { "X-User-Id": DEV_USER } })
+    fetch("/api/v1/engine/catalog", { headers: authHeaders() })
       .then(async (res) => {
         const body = await res.json();
         if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
@@ -44,7 +44,7 @@ export default function EngineView() {
       const entry = (catalog || []).find((item) => item.engine === selected);
       const res = await fetch("/api/v1/engine/tasks", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           task_id: `console-${Date.now()}`,
           task_type: entry?.task_types?.[0] || "QSP",

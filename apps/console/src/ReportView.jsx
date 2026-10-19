@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Button, InlineLoading, InlineNotification, Tag, TextInput } from "@carbon/react";
+import { authHeaders } from "./api.js";
 
-const DEV_USER = "admin";
 
 const STATE_TAG = {
   草稿: "gray",
@@ -23,7 +23,7 @@ export default function ReportView({ projectId }) {
   const [message, setMessage] = useState(null);
   const [busy, setBusy] = useState(false);
 
-  const auth = { "X-User-Id": DEV_USER };
+  const auth = authHeaders();
   const jsonAuth = { ...auth, "Content-Type": "application/json" };
 
   const loadReports = async () => {

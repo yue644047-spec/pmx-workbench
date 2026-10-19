@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { authHeaders } from "./api.js";
 import {
   Button,
   InlineNotification,
@@ -8,7 +9,6 @@ import {
   TextInput,
 } from "@carbon/react";
 
-const DEV_USER = "admin";
 
 // 第三屏：群体拟合（NLME / ANA-03）
 // 取数据集 → 按受试者分组 → 调 C++ 内核拟合 CL。
@@ -32,7 +32,7 @@ export default function NlmeView({ projectId }) {
       const [code, version] = dataset.split("@");
       const previewRes = await fetch(`/api/v1/dat/datasets/${code}/preview`, {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ project_id: projectId, version: Number(version || 1) }),
       });
       const previewBody = await previewRes.json();
@@ -54,7 +54,7 @@ export default function NlmeView({ projectId }) {
 
       const res = await fetch("/api/v1/ana/nlme/fit", {
         method: "POST",
-        headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           subjects,
           laplace,
