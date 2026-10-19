@@ -1,0 +1,36 @@
+[project]
+name = "pmx-workbench"
+version = "0.1.0"
+description = "定量药理学工作台 · 应用服务层（按《技术方案（总体设计·功能级细化）V2.1》实施）"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "sqlalchemy>=2.0",
+    "openpyxl>=3.1",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+]
+# OCR 走 PaddleOCR（Apache-2.0，本地推理、数据不出站）；体积大，故为可选组
+ocr = [
+    "paddleocr>=2.7",
+    "paddlepaddle>=2.6",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+filterwarnings = ["ignore::DeprecationWarning"]

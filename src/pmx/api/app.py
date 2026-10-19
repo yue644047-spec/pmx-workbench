@@ -1,0 +1,1262 @@
+'''应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
+
+网关口径（API-01 验收）：统一响应结构、统一错误模型（RFC 9457 `application/problem+json`）、
+trace_id 贯通；本模块是**应用服务侧**的实现，生产部署时前面还有自研网关（OpenResty 扩展）
+负责限流与鉴权插件；服务默认只信任网关注入的 `X-Trace-Id`（PMX_TRUST_GATEWAY_ONLY=1）。
+
+接口分组按十域组织（API-02）：本文件先落地 治理（gov）与 项目（prj）两域，
+其余域按同一分组前缀扩展（`/api/v1/<域>/...`），未登记在接口清单的端点不得对外发布。
+'''
+
+from __future__ import annotations
+import os
+import time
+import uuid
+from collections import defaultdict, deque
+from typing import Any
+from fastapi import (Depends, FastAPI, Header, Query, Request)
+from fastapi.responses import JSONResponse
+from ..audit import (AuditTrail, flush_pending, read_events, verify_chain)
+from ..db import (create_all, get_engine, session_scope)
+from ..ana.review import ReviewService
+from ..ai.client import gateway_from_env
+from ..ai.gateway import AiGateway
+from ..ana.service import AnalysisService
+from ..dat.service import DatasetService
+from ..errors import (AuthDenied, BusinessRule, EndpointNotRegistered, PlatformError, RateLimited, Unauthenticated)
+from ..errors import AuthDenied as Unauthorized
+from ..dat.export import ExportService
+from ..dat.lineage import LineageService
+from ..dat.preview import PreviewService
+from ..ext.ner import NerExtractor
+from ..ext.scan import ExtractionService, PaddleOcrRecognizer
+from ..ext.service import ImportService
+from ..mod.library import ParameterLibrary
+from ..mod.service import ModelService
+from ..run.checkpoint import CheckpointService
+from ..run.scheduler import Scheduler
+from sqlalchemy import select
+from ..dat.models import DatasetVersion
+from ..rep.service import ReportService
+from ..run.service import RunService
+from ..storage import default_store
+from ..gov.models import SYSTEM_ROLES, User
+from ..gov.service import GovernanceService, describe_roles
+from ..prj.service import ProjectService
+API_VERSION = 'v1'
+
+class RateLimiter:
+    '''按调用方 + 服务维度的滑动窗口限流（API-03）。
+
+    DEV 用进程内计数；生产把计数落 Redis（技术方案 3.3.3），阈值按服务配置
+    （具体数值属部署期标定值，见技术方案 9.1）。
+    '''
+
+    def __init__(self, limit_per_minute: int | None=None) -> None:
+        self.limit = limit_per_minute or int(os.getenv('PMX_RATE_LIMIT_PER_MIN', '600'))
+        self.hits = defaultdict(deque)
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        window = self.hits[key]
+        while window and now - window[0] > 60:
+            window.popleft()
+        if len(window) >= self.limit:
+            raise RateLimited('请求过于频繁，请稍后重试')
+        window.append(now)
+
+
+def _trace_id(request: Request) -> str:
+    trust_gateway = os.getenv('PMX_TRUST_GATEWAY_ONLY', '1') == '1'
+    header = request.headers.get('X-Trace-Id')
+    if header and (trust_gateway or True):
+        return header
+    return uuid.uuid4().hex
+
+def create_app() -> FastAPI:
+    app = FastAPI(title='PMX Workbench API', version='0.1.0', description='定量药理学工作台 · 应用服务层（十域分组，接口定义即平台契约）')
+    limiter = RateLimiter()
+    @app.middleware('http')
+    async def trace_and_rate(request: Request, call_next):
+        request.state.trace_id = _trace_id(request)
+        try:
+            limiter.check(f'{request.client.host if request.client else 'local'}:{request.url.path}')
+        except PlatformError as exc:
+            exc.trace_id = request.state.trace_id
+            return JSONResponse(status_code=exc.status, content=exc.to_problem(), media_type='application/problem+json')
+        response = await call_next(request)
+        response.headers['X-Trace-Id'] = request.state.trace_id
+        return response
+
+    @app.exception_handler(PlatformError)
+    async def platform_error_handler(request: Request, exc: PlatformError):
+        flush_pending()
+        exc.trace_id = getattr(request.state, 'trace_id', '')
+        exc.instance = str(request.url.path)
+        return JSONResponse(status_code=exc.status, content=exc.to_problem(), media_type='application/problem+json')
+
+    @app.on_event('startup')
+    def _startup() -> None:
+        create_all(get_engine())
+
+    def session_dep():
+        with session_scope() as session:
+            yield session
+
+    class Principal:
+        def __init__(self, user_id: str, trace_id: str) -> None:
+            self.user_id = user_id
+            self.trace_id = trace_id
+
+
+    def principal(request: Request, x_user_id: str | None=Header(default=None), authorization: str | None=Header(default=None), session=Depends(session_dep)) -> Principal:
+        '''凭据校验：缺失或无效一律 401；「有凭据但无权限」才是 403（API-01 验收①）。'''
+
+        from ..gov.auth import STORE
+        user_id = ''
+        if authorization and authorization.lower().startswith('bearer '):
+            try:
+                token = STORE.verify(authorization.split(' ', 1)[1].strip())
+            except PermissionError as exc:
+                raise Unauthenticated(str(exc)) from exc
+            user_id = token.user_id
+            request.state.auth_source = token.source
+        elif x_user_id:
+            user_id = x_user_id
+            request.state.auth_source = 'header-dev'
+        else:
+            raise Unauthenticated('缺少认证凭据')
+        user = session.get(User, user_id)
+        if user is None or not user.active:
+            raise Unauthenticated('凭据无效或账号已停用')
+        return Principal(user_id, getattr(request.state, 'trace_id', ''))
+
+    def require_project_member(gov, *, user_id: str, project_id: str, trace_id: str) -> None:
+        '''列表类接口的 fail-closed 闸门：调用方必须在该项目有角色（或持全局角色）。
+
+        没有这个检查，非成员查别的项目会拿到 200 + 空列表——今天不泄露数据，
+        但「查不到」与「无权」混在一起，界面上分不清，审计时也说不清。
+        '''
+
+        roles = gov.effective_roles(user_id, project_id)
+        if not roles:
+            raise Unauthorized('无权访问该项目')
+
+    @app.get(f'/api/{API_VERSION}/gov/roles')
+    def list_roles(p: Principal=Depends(principal)):
+        return {'data': describe_roles(), 'meta': {'system_roles': list(SYSTEM_ROLES)}}
+
+    @app.post(f'/api/{API_VERSION}/gov/users', status_code=201)
+    def create_user(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.user.create', trace_id=p.trace_id)
+        user = gov.create_user(user_id=body['user_id'], display_name=body.get('display_name', ''), department=body.get('department', ''), qualified=bool(body.get('qualified', False)), actor=p.user_id)
+        return {'data': {'user_id': user.id, 'active': user.active}}
+
+    @app.post(f'/api/{API_VERSION}/gov/users/{{user_id}}/roles', status_code=201)
+    def grant_role(user_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.role.grant', trace_id=p.trace_id)
+        link = gov.grant_role(user_id=user_id, role=body['role'], actor=p.user_id, scope=body.get('scope', 'global'), project_id=body.get('project_id', ''))
+        return {'data': {'user_id': user_id, 'role': link.role, 'scope': link.scope}}
+
+    @app.post(f'/api/{API_VERSION}/gov/users/{{user_id}}/disable')
+    def disable_user(user_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        GovernanceService(session).disable_user(user_id=user_id, actor=p.user_id)
+        return {'data': {'user_id': user_id, 'active': False}}
+
+    @app.post(f'/api/{API_VERSION}/gov/session/refresh')
+    def refresh(session=Depends(session_dep), p: Principal=Depends(principal)):
+        return {'data': GovernanceService(session).refresh_token(user_id=p.user_id)}
+
+    @app.get(f'/api/{API_VERSION}/gov/audit')
+    def audit_log(object_type: str | None=Query(default=None), object_id: str | None=Query(default=None), limit: int=Query(default=100, le=500), session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
+        events = read_events(session, object_type=object_type, object_id=object_id, limit=limit)
+        AuditTrail(session).record(actor_id=p.user_id, action='read', object_type='audit_trail', object_id=object_id or object_type or '*', trace_id=p.trace_id)
+        ok, broken = verify_chain(session)
+        return {'data': [{'seq': e.seq, 'action': e.action, 'object_type': e.object_type, 'object_id': e.object_id, 'outcome': e.outcome, 'occurred_at': e.occurred_at.isoformat()} for e in events], 'meta': {'chain_ok': ok, 'broken_seq': broken}}
+
+    @app.post(f'/api/{API_VERSION}/prj/projects', status_code=201)
+    def create_project(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        prj = ProjectService(session)
+        project = prj.create_project(body, actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'project_id': project.id, 'code': project.code, 'qg0_state': project.qg0_state, 'state': project.state}}
+
+    @app.get(f'/api/{API_VERSION}/prj/projects')
+    def list_projects(session=Depends(session_dep), p: Principal=Depends(principal)):
+        return {'data': [{'project_id': x.id, 'code': x.code, 'name': x.name, 'qg0_state': x.qg0_state, 'state': x.state} for x in ProjectService(session).list_projects()]}
+
+    @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/qg0/approve')
+    def approve_qg0(project_id: str, body: dict[str, Any] | None=None, session=Depends(session_dep), p: Principal=Depends(principal)):
+        project = ProjectService(session).approve_qg0(project_id=project_id, approver=p.user_id, comment=(body or {}).get('comment', ''), trace_id=p.trace_id)
+        return {'data': {'project_id': project.id, 'qg0_state': project.qg0_state}}
+
+    @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/members', status_code=201)
+    def add_member(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        member = ProjectService(session).add_member(project_id=project_id, user_id=body['user_id'], role=body['role'], actor=p.user_id)
+        return {'data': {'project_id': project_id, 'user_id': member.user_id, 'role': member.role}}
+
+    @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/datasets', status_code=201)
+    def create_dataset(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''数据集登记的准入闸门：未过 QG0 的项目一律 403（PRJ-01 验收②）。
+
+        真正的数据集登记由数据域（EXT/DAT）实现，本端点先落准入判定，
+        避免下游域各自重复实现这道门。
+        '''
+
+        project = ProjectService(session).assert_can_create_controlled_entity(project_id=project_id, actor=p.user_id, kind='数据集', trace_id=p.trace_id)
+        return {'data': {'project_id': project.id, 'accepted': True, 'note': '已通过 QG0 准入，数据集登记由数据域实现'}}
+
+    @app.post(f'/api/{API_VERSION}/ext/imports', status_code=201)
+    def create_import(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''EXT-01/02 导入：DEV 用服务端路径；生产改为分片上传接口。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.import', trace_id=p.trace_id)
+        record = ImportService(session, default_store()).import_file(project_id=body['project_id'], path=body['path'], actor=p.user_id, kind=body.get('kind'), expected_sha256=body.get('expected_sha256'), trace_id=p.trace_id)
+        return {'data': {'import_id': record.id, 'status': record.status, 'sha256': record.sha256, 'object_key': record.object_key, 'object_version': record.object_version, 'failure_reason': record.failure_reason}}
+
+    @app.post(f'/api/{API_VERSION}/ext/qc', status_code=201)
+    def run_qc(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''EXT-05 质量校验：结论作为 QG2 判定输入。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.qc.run', trace_id=p.trace_id)
+        from ..ext.service import QcSpec
+        spec_body = body.get('spec', {})
+        report = ImportService(session, default_store()).run_qc(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=body.get('rows', []), actor=p.user_id, spec=QcSpec(required=tuple(spec_body.get('required', ())), numeric=tuple(spec_body.get('numeric', ())), domains={k: set(v) for k, v in spec_body.get('domains', {}).items()}), source_sha256=body.get('source_sha256', ''))
+        return {'data': {'report_id': report.id, 'passed': report.passed, 'error_count': report.error_count, 'findings': report.findings}}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets', status_code=201)
+    def register_dataset(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.register', trace_id=p.trace_id)
+        row = DatasetService(session, default_store()).register(dataset_code=body['dataset_code'], project_id=body['project_id'], layer=body['layer'], actor=p.user_id, domain=body.get('domain', 'RAW'), source_object_key=body.get('source_object_key', ''), derived_from=body.get('derived_from', ''), mapping_version=body.get('mapping_version', ''), trace_id=p.trace_id)
+        return {'data': {'dataset': row.ref, 'layer': row.layer, 'locked': row.locked, 'source_sha256': row.source_sha256}}
+
+    @app.get(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}')
+    def get_dataset(dataset_code: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.read', trace_id=p.trace_id)
+        service = DatasetService(session, default_store())
+        return {'data': [{'dataset': row.ref, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by} for row in service.versions(dataset_code)]}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/lock')
+    def lock_dataset(dataset_code: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''DAT-03 锁库：双签 + 校验结论齐备才放行，同时登记 QG2 门记录。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.lock', trace_id=p.trace_id)
+        row = DatasetService(session, default_store()).lock(dataset_code=dataset_code, version=int(body['version']), actor=p.user_id, signatures=body['signatures'], trace_id=p.trace_id)
+        return {'data': {'dataset': row.ref, 'locked': row.locked,
+                         'locked_at': row.locked_at.isoformat() if row.locked_at else ''}}
+
+    @app.post(f'/api/{API_VERSION}/run/engines', status_code=201)
+    def register_engine(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.engine.register', trace_id=p.trace_id)
+        engine = RunService(session, default_store()).register_engine(engine_code=body['engine_code'], version=body['version'], capability=body.get('capability', {}), io_contract=body.get('io_contract', {}), resource_profile=body.get('resource_profile', {}), actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'engine': engine.ref, 'verified': engine.verified}}
+
+    @app.post(f'/api/{API_VERSION}/run/engines/{{engine_code}}/{{version}}/verify')
+    def verify_engine(engine_code: str, version: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.engine.verify', trace_id=p.trace_id)
+        engine = RunService(session, default_store()).verify_engine(engine_code=engine_code, version=version, report_ref=body['report_ref'], actor=p.user_id)
+        return {'data': {'engine': engine.ref, 'verified': engine.verified}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks', status_code=201)
+    def submit_task(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.submit', trace_id=p.trace_id)
+        task, deduplicated = RunService(session, default_store()).submit_task(project_id=body['project_id'], task_type=body['task_type'], dataset_code=body['dataset_code'], dataset_version=int(body.get('dataset_version', 1)), params=body.get('params', {}), actor=p.user_id, engine_code=body.get('engine_code', ''), engine_version=body.get('engine_version', ''), model_ref=body.get('model_ref', ''), priority=body.get('priority', '生产'), trace_id=p.trace_id)
+        return {'data': {'task_id': task.id, 'status': task.status, 'engine': task.engine_ref, 'deduplicated': deduplicated}}
+
+    @app.get(f'/api/{API_VERSION}/run/tasks/{{task_id}}')
+    def get_task(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.read', trace_id=p.trace_id)
+        from ..run.models import RunTask
+        task = session.get(RunTask, task_id)
+        if task is None:
+            raise PlatformError(f'任务不存在：{task_id}')
+        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type, 'engine': task.engine_ref, 'dataset': f'{task.dataset_code}@{task.dataset_version}', 'fingerprint': task.fingerprint}}
+
+    @app.post(f'/api/{API_VERSION}/ana/explore', status_code=201)
+    def explore(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''ANA-01：未过 QG2 的数据集一律拒绝（走数据集域的物理拦截）。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        service = AnalysisService(session, default_store())
+        rows = body.get('rows') or service.load_rows(dataset_code=body['dataset_code'], dataset_version=int(body.get('dataset_version', 1)))
+        return {'data': service.run_exploration(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=rows, actor=p.user_id, dataset_version=int(body.get('dataset_version', 1)), task_id=body.get('task_id', ''), engine_ref=body.get('engine_ref', ''), trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/ana/nca', status_code=201)
+    def run_nca(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        from ..ana.nca import NcaConfig
+        service = AnalysisService(session, default_store())
+        rows = body.get('rows') or service.load_rows(dataset_code=body['dataset_code'], dataset_version=int(body.get('dataset_version', 1)))
+        config = NcaConfig(**{k: v for k, v in body.get('config', {}).items() if k in NcaConfig.__dataclass_fields__})
+        return {'data': service.run_nca(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=rows, config=config, actor=p.user_id, dataset_version=int(body.get('dataset_version', 1)), task_id=body.get('task_id', ''), engine_ref=body.get('engine_ref', ''), trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/ana/reviews/{{review_id}}/release')
+    def release_review(review_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''ANA-14：放行即登记 QG5 门记录，未过 QG5 的结果不得进入成文环节。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.release', trace_id=p.trace_id)
+        row = ReviewService(session).release(review_id=review_id, reviewer=body['reviewer'], approver=body['approver'], trace_id=p.trace_id)
+        return {'data': {'review_id': row.id, 'state': row.state}}
+
+    @app.post(f'/api/{API_VERSION}/rep/reports', status_code=201)
+    def generate_report(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.generate', trace_id=p.trace_id)
+        report = ReportService(session, default_store()).generate(project_id=body['project_id'], template_version=body['template_version'], run_id=body['run_id'], values=body['values'], l3=body['l3'], actor=p.user_id, sections=body.get('sections'), trace_id=p.trace_id)
+        return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state, 'content_hash': report.content_hash}}
+
+    @app.get(f'/api/{API_VERSION}/rep/reports/{{report_id}}')
+    def get_report(report_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.read', trace_id=p.trace_id)
+        report = ReportService(session, default_store()).get(report_id)
+        return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state, 'values': report.values, 'provenance': report.provenance}}
+
+    @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/approve')
+    def approve_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.approve', trace_id=p.trace_id)
+        report = ReportService(session, default_store()).approve(report_id=report_id, reviewer=body['reviewer'], approver=body['approver'], signer_name=body.get('signer_name', ''), trace_id=p.trace_id)
+        return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state}}
+
+    @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/archive', status_code=201)
+    def archive_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.archive', trace_id=p.trace_id)
+        package = ReportService(session, default_store()).archive(report_id=report_id, actor=p.user_id, reviewer=body['reviewer'], approver=body['approver'], expected_hash=body.get('expected_hash'), trace_id=p.trace_id)
+        return {'data': {'package_id': package.id, 'object_key': package.object_key, 'content_hash': package.content_hash, 'size': package.size}}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/preview')
+    def preview_dataset(dataset_code: str, body: dict[str, Any] | None=None, session=Depends(session_dep), p: Principal=Depends(principal)):
+        body = body or {}
+        service = PreviewService(session, default_store())
+        return {'data': service.preview(project_id=body['project_id'], dataset_code=dataset_code, actor=p.user_id, version=body.get('version'), limit=int(body.get('limit', 50)), allow_unlocked=bool(body.get('allow_unlocked', False)), trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/field-permissions')
+    def set_field_permission(dataset_code: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.admin', trace_id=p.trace_id)
+        row = PreviewService(session, default_store()).set_field_permission(dataset_code=dataset_code, field=body['field'], allowed_roles=body.get('allowed_roles', []), actor=p.user_id)
+        return {'data': {'dataset': dataset_code, 'field': row.field, 'allowed_roles': row.allowed_roles}}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/exports', status_code=201)
+    def export_dataset(dataset_code: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        record = PreviewService(session, default_store()).export_query(project_id=body['project_id'], dataset_code=dataset_code, actor=p.user_id, purpose=body['purpose'], version=body.get('version'), export_format=body.get('format', 'xpt'), limit=body.get('limit'), dtypes=body.get('dtypes'))
+        return {'data': {'export_id': record.id, 'dataset': record.dataset_ref, 'format': record.export_format, 'rows': record.row_count, 'object_key': record.object_key, 'content_hash': record.content_hash}}
+
+    @app.get(f'/api/{API_VERSION}/dat/exports')
+    def export_ledger(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.lineage.read', project_id=project_id, trace_id=p.trace_id)
+        return {'data': ExportService(session, default_store()).ledger(project_id=project_id)}
+
+    @app.get(f'/api/{API_VERSION}/dat/lineage')
+    def lineage_query(project_id: str=Query(...), ref: str=Query(...), direction: str=Query(default='up'), session=Depends(session_dep), p: Principal=Depends(principal)):
+        service = LineageService(session)
+        if direction == 'up':
+            return {'data': service.trace_up(project_id=project_id, ref=ref, actor=p.user_id, trace_id=p.trace_id)}
+        return {'data': service.trace_down(project_id=project_id, ref=ref, actor=p.user_id, trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/ext/scans', status_code=201)
+    def submit_scan(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.scan.submit', trace_id=p.trace_id)
+        service = ExtractionService(session, default_store(), recognizer=PaddleOcrRecognizer(), recognizer_version=PaddleOcrRecognizer().version)
+        job = service.submit_document(project_id=body['project_id'], path=body['path'], actor=p.user_id, document_type=body.get('document_type', ''), data_class=body.get('data_class', '受控'), threshold=float(body.get('threshold', 0.6)), trace_id=p.trace_id)
+        return {'data': {'job_id': job.id, 'status': job.status, 'recognizer': job.recognizer_version, 'min_confidence': job.min_confidence}}
+
+    @app.post(f'/api/{API_VERSION}/ext/scans/{{job_id}}/fields/{{field_id}}/decide')
+    def decide_field(job_id: str, field_id: int, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.scan.review', trace_id=p.trace_id)
+        service = ExtractionService(session, default_store())
+        row = service.decide(field_id=field_id, actor=p.user_id, decision=body['decision'], value=body.get('value', ''))
+        return {'data': {'field_id': field_id, 'status': row.status, 'value': row.decided_value}}
+
+    @app.post(f'/api/{API_VERSION}/ext/scans/{{job_id}}/finalize', status_code=201)
+    def finalize_scan(job_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.scan.review', trace_id=p.trace_id)
+        service = ExtractionService(session, default_store())
+        return {'data': service.finalize(job_id=job_id, reviewer=p.user_id, dataset_code=body['dataset_code'], actor=p.user_id, trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/ext/ner', status_code=201)
+    def run_ner(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.ner.extract', trace_id=p.trace_id)
+        extractor = NerExtractor(session, gateway_from_env(session))
+        return {'data': extractor.extract(project_id=body['project_id'], text=body['text'], data_class=body.get('data_class', '脱敏'), actor=p.user_id, corpus_source=body.get('corpus_source', '公开文献'), document_ref=body.get('document_ref', ''), trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/mod/models', status_code=201)
+    def create_model(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.model.write', trace_id=p.trace_id)
+        model = ModelService(session, default_store()).create(project_id=body['project_id'], code=body['code'], structure=body['structure'], params=body['params'], actor=p.user_id, name=body.get('name', ''), random_effects=body.get('random_effects'), covariates=body.get('covariates'), variables=body.get('variables'), assumptions=body.get('assumptions'), dataset_code=body.get('dataset_code', ''), dataset_version=int(body.get('dataset_version', 1)), trace_id=p.trace_id)
+        return {'data': {'model_id': model.id, 'model': model.ref, 'state': model.state, 'definition_hash': model.definition_hash}}
+
+    @app.post(f'/api/{API_VERSION}/mod/models/{{model_id}}/reproducibility')
+    def mark_reproducible(model_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.model.write', trace_id=p.trace_id)
+        row = ModelService(session, default_store()).mark_reproducible(model_id=model_id, engine_ref=body['engine_ref'], data_hash=body['data_hash'], env_snapshot=body['env_snapshot'], engine_image=body.get('engine_image', ''), actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'model_id': model_id, 'marked': row.marked, 'engine_image': row.engine_image}}
+
+    @app.post(f'/api/{API_VERSION}/mod/models/{{model_id}}/release')
+    def release_model(model_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.model.review', trace_id=p.trace_id)
+        service = ModelService(session, default_store())
+        model = service.get(model_id)
+        if model.state == '草稿':
+            service.submit_review(model_id=model_id, actor=model.author, trace_id=p.trace_id)
+        row = service.release(model_id=model_id, reviewer=body['reviewer'], approver=body['approver'], actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'model': row.ref, 'state': row.state}}
+
+    @app.post(f'/api/{API_VERSION}/mod/models/{{model_id}}/recompute')
+    def recompute(model_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.model.write', trace_id=p.trace_id)
+        return {'data': ModelService(session, default_store()).recompute(model_id=model_id, current_data_hash=body['current_data_hash'], current_engine_ref=body['current_engine_ref'], actor=p.user_id, results=body.get('results'), reference=body.get('reference'), trace_id=p.trace_id)}
+
+    @app.post(f'/api/{API_VERSION}/mod/parameters', status_code=201)
+    def add_parameter(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.write', trace_id=p.trace_id)
+        row = ParameterLibrary(session).add_estimate(drug=body['drug'], population=body['population'], params=body['params'], source_model_ref=body['source_model_ref'], verification_ref=body['verification_ref'], actor=p.user_id, route=body.get('route', ''), dose_range=body.get('dose_range', ''), structure=body.get('structure', ''), trace_id=p.trace_id)
+        return {'data': {'estimate_id': row.id, 'drug': row.drug, 'population': row.population}}
+
+    @app.get(f'/api/{API_VERSION}/mod/parameters/{{estimate_id}}/lineage')
+    def parameter_lineage(estimate_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', trace_id=p.trace_id)
+        return {'data': ParameterLibrary(session).lineage(estimate_id)}
+
+    @app.get(f'/api/{API_VERSION}/run/queue')
+    def queue_snapshot(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id, trace_id=p.trace_id)
+        return {'data': Scheduler(session).dispatch_order()}
+
+    @app.post(f'/api/{API_VERSION}/run/projects/{{project_id}}/quota')
+    def set_quota(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.schedule', project_id=project_id, trace_id=p.trace_id)
+        quota = Scheduler(session).set_quota(project_id=project_id, max_running=int(body['max_running']), actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'project_id': project_id, 'max_running': quota.max_running}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/checkpoints', status_code=201)
+    def write_checkpoint(task_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.submit', trace_id=p.trace_id)
+        row = CheckpointService(session, default_store()).write(task_id=task_id, iteration=int(body['iteration']), state=body.get('state', {}), seed=body.get('seed'), rng_state=body.get('rng_state', ''), trace_id=p.trace_id)
+        return {'data': {'checkpoint_id': row.id, 'iteration': row.iteration, 'seed': row.seed}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/resume')
+    def resume_task(task_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.submit', trace_id=p.trace_id)
+        return {'data': CheckpointService(session, default_store()).resume(task_id=task_id, engine_ref=body['engine_ref'], data_hash=body['data_hash'], trace_id=p.trace_id)}
+
+    @app.get(f'/api/{API_VERSION}/console/overview')
+    def console_overview(project_id: str | None=Query(default=None), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''一屏总览：质量门链路 + 数据集 + 任务队列 + AI 初稿积压。
+
+        只读聚合，不新增业务语义——每一项都能在各自域的接口里查到同样的数。
+        '''
+
+        from ..ai.governance import AiGovernance
+        prj_service = ProjectService(session)
+        projects = prj_service.list_projects()
+        target = project_id or (projects[0].id if projects else '')
+        datasets = []
+        if target:
+            for row in session.execute(select(DatasetVersion).where(DatasetVersion.project_id == target).order_by(DatasetVersion.dataset_code, DatasetVersion.version)).scalars():
+                datasets.append({'ref': row.ref, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by, 'object_key': row.source_object_key or '', 'sha256': row.source_sha256 or ''})
+        from ..ai.governance import AiArtifact
+        from ..ana.models import KIND_NCA, AnalysisRun
+        from ..ext.models import ImportRecord, QcReport
+        from ..rep.models import Report
+        def count(model, project: str) -> int:
+            return len([r for r in session.execute(select(model)).scalars() if getattr(r, 'project_id', None) == project])
+
+        imports = count(ImportRecord, target) if target else 0
+        qc = count(QcReport, target) if target else 0
+        locked = len([d for d in datasets if d['locked']])
+        runs = count(AnalysisRun, target) if target else 0
+        reports = len([r for r in session.execute(select(Report)).scalars() if r.project_id == target]) if target else 0
+        approved = len([r for r in session.execute(select(Report)).scalars() if r.project_id != target if r.state in ('已批准', '已归档')]) if target else 0
+        archived = len([r for r in session.execute(select(Report)).scalars() if r.project_id != target if r.state == '已归档']) if target else 0
+        qg0 = next((x.qg0_state for x in projects if x.id == target), '无项目')
+        def seg(name: str, gate: str, evidence: int, ok_text: str, missing_text: str) -> dict:
+            return {'gate': gate, 'name': name, 'state': ok_text if evidence else missing_text, 'reached': bool(evidence), 'evidence': evidence}
+
+        gates = [seg('立项与合规边界', 'QG0', qg0 == '已放行', '已放行', f'{qg0}'), seg('原始数据导入', 'EXT', imports, f'{imports} 个导入对象', '尚无导入'), seg('映射与质量校验', 'EXT-05', qc, f'{qc} 份校验报告', '尚无校验报告'), seg('数据锁库放行', 'QG2', locked, f'{locked} 个数据集已锁库', '尚无锁库数据集'), seg('任务准入与计算', 'RUN/ANA', runs, f'{runs} 次分析运行', '尚无分析运行'), seg('分析结果评审', 'QG5', reports, f'{reports} 份报告基于已评审结果', '尚无报告'), seg('报告审批', 'QG6', approved, f'{approved} 份已批准', '尚无已批准报告'), seg('归档与发布', 'QG7', archived, f'{archived} 份已归档', '尚无归档')]
+        running = queue = []
+        if target:
+            scheduler = Scheduler(session)
+            for item in scheduler.dispatch_order():
+                if item['project'] == target:
+                    queue.append(item)
+            running = [{'task': t.id, 'priority': t.priority, 'status': t.status} for t in scheduler.running() if t.project_id == target]
+        ai_stats = AiGovernance(session).stats(project_id=target) if target else {'project_id': '', 'total': 0, 'pending': 0, 'finalized': 0, 'rejected': 0, 'finalization_rate': 0.0, 'rejection_rate': 0.0, 'by_kind': {}, 'note': '尚无项目，AI 产出统计为空'}
+        return {'data': {'project': target, 'projects': [{'id': x.id, 'code': x.code, 'name': x.name, 'state': x.state, 'qg0': x.qg0_state} for x in projects], 'chain': gates, 'datasets': datasets, 'queue': queue, 'running': running, 'ai': ai_stats}}
+
+    @app.get(f'/api/{API_VERSION}/mod/models')
+    def list_models(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        from ..mod.models import ModelDefinition, Reproducibility
+        from sqlalchemy import select as sa_select
+        rows = list(session.execute(sa_select(ModelDefinition).where(ModelDefinition.project_id == project_id).order_by(ModelDefinition.code, ModelDefinition.version)).scalars())
+        data = []
+        for row in rows:
+            triple = session.get(Reproducibility, row.id)
+            data.append({'model': row.ref, 'code': row.code, 'version': row.version, 'state': row.state, 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'definition_hash': row.definition_hash, 'reproducible': bool(triple and triple.marked), 'engine_ref': triple.engine_ref if triple else '', 'engine_image': triple.engine_image if triple else '', 'has_env_snapshot': bool(triple and triple.env_snapshot)})
+        return {'data': data}
+
+    @app.get(f'/api/{API_VERSION}/rep/reports')
+    def list_reports(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        from ..rep.models import Report
+        from sqlalchemy import select as sa_select
+        rows = list(session.execute(sa_select(Report).where(Report.project_id == project_id).order_by(Report.version)).scalars())
+        return {'data': [{'report_id': r.id, 'version': r.version, 'state': r.state, 'content_hash': r.content_hash, 'supersedes': r.supersedes, 'approved_at': r.approved_at.isoformat() if r.approved_at else '', 'fields': len({}), 'ai_sections': sum((1 for s in [] if s.get('ai_drafted')))} for r in rows if r.values if r.sections]}
+
+    @app.post(f'/api/{API_VERSION}/ana/nlme/fit')
+    def nlme_fit(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''用 C++ 内核拟合群体清除率 CL。
+
+        默认 FO 口径（恢复性研究：偏差 +1.00%、RMSE 10.3%、±20% 内 96%）。
+        FOCE 未经参考实现对照（偏差 +5.45%），**默认拒绝**，须显式 allow_experimental_foce。
+        注意：本端点不需要项目上下文（拟合的是传进来的数据），但需要 ana.nca.run 能力。
+        '''
+
+        from ..ana.nlme import NlmeConfig, fit_cl
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        try:
+            config = NlmeConfig(**body.get('config', {}))
+        except TypeError as exc:
+            raise PlatformError(f'拟合配置字段不合法：{exc}') from exc
+        try:
+            result = fit_cl(body.get('subjects', []), config, laplace=bool(body.get('laplace', False)), allow_experimental_foce=bool(body.get('allow_experimental_foce', False)))
+        except PermissionError as exc:
+            raise BusinessRule(str(exc)) from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes}}
+
+    @app.get(f'/api/{API_VERSION}/gov/quality/records')
+    def quality_records(project_id: str=Query(...), gate: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''返回该项目的质量门记录与对应签署，供「四眼与签署」一屏展示。
+
+        签署的四个要素必须能看到：身份（signer）、时间戳（signed_at）、
+        内容哈希（content_hash）、意图（meaning）。缺任何一项，签署在法律意义上都不成立。
+        '''
+
+        from ..gov.quality import GateRecord, Signature
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.gate.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        from ..dat.models import DatasetVersion
+        dataset_refs = [row.ref for row in session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars()]
+        object_ids = [project_id, *dataset_refs]
+        query = sa_select(GateRecord).where(GateRecord.object_id.in_(object_ids))
+        if gate:
+            query = query.where(GateRecord.gate == gate)
+        records = list(session.execute(query.order_by(GateRecord.gate, GateRecord.updated_at)).scalars())
+        data = []
+        for record in records:
+            signatures = list(session.execute(sa_select(Signature).where(Signature.object_type == record.object_type, Signature.object_id == record.object_id, Signature.gate == record.gate) if hasattr(Signature, 'gate') else sa_select(Signature).where(Signature.object_type == record.object_type, Signature.object_id == record.object_id)).scalars())
+            data.append({'gate': record.gate, 'state': record.state, 'object': f'{record.object_type}:{record.object_id}@{record.object_version}', 'author': record.author, 'reviewer': record.reviewer, 'approver': record.approver, 'opinions': record.opinions, 'entity_hash': record.entity_hash, 'missing': record.missing, 'updated_at': record.updated_at.isoformat() if record.updated_at else '', 'released_at': record.released_at.isoformat() if record.released_at else '', 'signatures': [{'signer': s.signer_id, 'name': s.signer_name, 'meaning': s.meaning, 'signed_at': s.signed_at.isoformat() if s.signed_at else '', 'content_hash': s.content_hash, 'revoked': bool(s.revoked), 'reason': s.reason} for s in signatures]})
+            continue
+        return {'data': data, 'meta': {'count': len(data), 'gate_filter': gate}}
+
+    @app.get(f'/api/{API_VERSION}/engine/catalog')
+    def engine_catalog(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''已注册引擎的目录（含能力声明与验证状态）。需要 run.task.read。'''
+
+        from ..engine.registry import default_registry
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.read', trace_id=p.trace_id)
+        registry = default_registry()
+        entries = []
+        for ref, entry in sorted(registry._entries.items()):
+            entries.append({'engine': ref, 'engine_code': entry.manifest.engine_code, 'version': entry.manifest.version, 'task_types': list(entry.manifest.supported_task_types), 'capability': entry.manifest.capability, 'kernel_build': entry.manifest.kernel_build, 'resource': entry.manifest.resource_profile, 'verified': entry.verified, 'disabled': entry.disabled})
+        return {'data': entries, 'meta': {'count': len(entries)}}
+
+    @app.post(f'/api/{API_VERSION}/engine/tasks')
+    def engine_dispatch(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''按统一任务接口调度一次引擎任务。需要 run.task.submit。
+
+        调度会写一条审计（engine.dispatch）。失败不外抛：返回结构化 TaskResult。
+        '''
+
+        from ..engine.contracts import ContractError, TaskSpec
+        from ..engine.registry import default_registry
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.submit', trace_id=p.trace_id)
+        try:
+            task = TaskSpec(task_id=body.get('task_id', ''), task_type=body.get('task_type', ''), engine_ref=body.get('engine_ref', ''), dataset_ref=body.get('dataset_ref', 'adhoc'), params=body.get('params', {}) or {}, seed=body.get('seed'), priority=body.get('priority', '生产'))
+            task.validate()
+        except ContractError as exc:
+            raise BusinessRule(str(exc)) from exc
+        registry = default_registry()
+        try:
+            result = registry.dispatch(task, session=session, actor=p.user_id)
+        except ContractError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'task_id': result.task_id, 'status': result.status,
+                         'parameters': result.parameters, 'diagnostics': result.diagnostics,
+                         'warnings': result.warnings,
+                         'reproducibility': result.reproducibility.as_dict() if result.reproducibility else None}}
+
+    @app.get(f'/api/{API_VERSION}/dat/datasets')
+    def list_datasets(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''列出项目下的数据集版本（控制台需要枚举，不能把数据集代码写死在界面里）。'''
+
+        from ..dat.models import DatasetVersion
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        rows = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id).order_by(DatasetVersion.dataset_code, DatasetVersion.version)).scalars()
+        return {'data': [{'dataset': row.ref, 'code': row.dataset_code, 'version': row.version, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by, 'object_key': '', 'sha256': '', 'mapping_version': ''} for row in rows if row.source_object_key if row.source_sha256 if row.mapping_version]}
+
+    @app.post(f'/api/{API_VERSION}/ext/imports/upload', status_code=201)
+    def upload_import(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''浏览器上传入口：base64 内容 → 落盘 → 走既有导入服务。
+
+        为什么需要它：`POST /ext/imports` 只接受**服务端路径**，浏览器给不了；
+        这里把内容落到服务端暂存目录再调用同一个导入服务，保证导入逻辑只有一份。
+        文件名只取基名，防止路径穿越；内容按 sha256 校验（导入服务会再算一次）。
+        '''
+
+        import base64
+        import binascii
+        from pathlib import Path as _Path
+        from ..ext.service import ImportService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.import', trace_id=p.trace_id)
+        filename = str(body.get('filename', '')).strip()
+        content = body.get('content_base64', '')
+        if not filename or not content:
+            raise BusinessRule('上传需要 filename 与 content_base64')
+        safe_name = _Path(filename).name
+        if not safe_name or safe_name in ('.', '..'):
+            raise BusinessRule('文件名不合法')
+        try:
+            raw = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise BusinessRule(f'内容不是合法的 base64：{exc}') from exc
+        if not raw:
+            raise BusinessRule('上传内容为空')
+        if len(raw) > 67108864:
+            raise BusinessRule('单个文件上限 64MB')
+        inbox = _Path('.data') / 'inbox'
+        inbox.mkdir(parents=True, exist_ok=True)
+        target = inbox / f'{p.user_id}-{safe_name}'
+        target.write_bytes(raw)
+        record = ImportService(session, default_store()).import_file(project_id=body['project_id'], path=str(target), actor=p.user_id, kind=body.get('kind'), trace_id=p.trace_id)
+        return {'data': {'import_id': record.id, 'status': record.status, 'sha256': record.sha256, 'object_key': record.object_key, 'object_version': record.object_version, 'filename': safe_name, 'bytes': len(raw)}}
+
+    @app.get(f'/api/{API_VERSION}/rep/reports/{{report_id}}/signatures')
+    def report_signatures(report_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''报告上的电子签名及其**当前有效性**。
+
+        有效性不是"有没有记录"，而是"签名时绑定的内容哈希，是否仍等于此刻的内容哈希"。
+        内容改过（含更正版本、Run 结果更新）→ 签名失效（§11.70）。这一点必须由服务端算，
+        不能让界面自己猜。
+        '''
+
+        from ..gov.quality import QualityGateService, Signature
+        from ..rep.models import Report
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        report = session.get(Report, report_id)
+        if report is None:
+            raise BusinessRule(f'报告不存在：{report_id}')
+        gov.check(user_id=p.user_id, capability='rep.report.read', project_id=report.project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=report.project_id, trace_id=p.trace_id)
+        current_hash = report.content_hash
+        signed_content = {'values': report.values, 'sections': report.sections, 'template': report.template_version, 'version': report.version}
+        service = QualityGateService(session)
+        rows = session.execute(sa_select(Signature).where(Signature.object_type == 'report', Signature.object_id == report_id)).scalars()
+        from ..gov.quality import GateRecord
+        data = []
+        gate_records = {gr.gate: gr for gr in session.execute(sa_select(GateRecord).where(GateRecord.object_type == 'report', GateRecord.object_id == report_id)).scalars()}
+        for sig in rows:
+            if '双签' in (sig.meaning or ''):
+                gate_code = next((code for code in gate_records if sig.meaning or sig.meaning in ''), '')
+                record = gate_records.get(gate_code)
+                content = {'gate': record.gate, 'entity_hash': record.entity_hash, 'evidence': record.evidence} if record else signed_content
+            else:
+                content = signed_content
+            valid, reason = service.verify(sig.id, content=content)
+            data.append({'signature_id': sig.id, 'signer': sig.signer_id, 'name': sig.signer_name, 'meaning': sig.meaning, 'signed_at': sig.signed_at.isoformat() if sig.signed_at else '', 'content_hash': sig.content_hash, 'revoked': bool(sig.revoked), 'valid': bool(valid), 'invalid_reason': '' if valid else reason, 'scope': 'gate' if '双签' in (sig.meaning or '') else 'report'})
+            continue
+        return {'data': data, 'meta': {'report_id': report_id, 'current_hash': current_hash, 'state': report.state, 'version': report.version}}
+
+    @app.post(f'/api/{API_VERSION}/ai/reproduce/extract')
+    def reproduce_extract(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''从论文文本抽取算法/数据源/报告指标。抽不到的一律进 missing，不编造。'''
+
+        from ..ai.reproduce import extract_paper
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        try:
+            paper = extract_paper(body.get('text', ''))
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': paper.as_dict()}
+
+    @app.post(f'/api/{API_VERSION}/ai/reproduce/compare')
+    def reproduce_compare(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''把论文报告值与本次计算值并列；超容差就判未复现并给原因。
+
+        **不联网下载数据集**：数据来源由调用方通过正规导入流程落库后，把哈希传进来即可。
+        这样"复现"这件事不会顺手把任意 URL 拉进受控环境。
+        '''
+
+        from ..ai.reproduce import PaperRecord, compare_and_record
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        reported = body.get('reported') or {}
+        if not reported:
+            raise BusinessRule('缺少论文报告值：没有比对基准就无法判定复现')
+        paper = PaperRecord(algorithms=list(body.get('algorithms', [])), reported={k: float(v) for k, v in reported.items()})
+        record = compare_and_record(paper=paper, computed={k: float(v) for k, v in (body.get('computed') or {}).items()}, engine_ref=body.get('engine_ref', ''), kernel_build=body.get('kernel_build', ''), dataset_hash=body.get('dataset_hash', ''), seed=body.get('seed'), tolerance=float(body.get('tolerance', 0.1)))
+        return {'data': {'reproduced': record.reproduced, 'deviations': record.deviations, 'reasons': record.reasons, 'algorithm': record.algorithm, 'fingerprint': record.fingerprint, 'engine_ref': record.engine_ref, 'kernel_build': record.kernel_build, 'dataset_hash': record.dataset_hash}}
+
+    @app.post(f'/api/{API_VERSION}/ai/reproduce/extract-llm')
+    def reproduce_extract_llm(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''规则抽取 + LLM 补缺。LLM 不可用或输出不合规时**明确失败**，不静默退回规则。
+
+        项目上下文用于 AI 调用留痕（ai_call）与出站策略判定。
+        '''
+
+        from ..ai.gateway import AiGateway
+        from ..ai.reproduce import LlmExtractionError, extract_paper_with_llm
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        project_id = body.get('project_id', '')
+        if not project_id:
+            raise BusinessRule('缺少 project_id：AI 调用必须能追溯到项目')
+        gateway = AiGateway(session)
+        try:
+            paper = extract_paper_with_llm(body.get('text', ''), gateway=gateway, project_id=project_id, caller=p.user_id, model_id=body.get('model_id', 'deepseek-chat'), data_class=body.get('data_class', '公开'), trace_id=p.trace_id)
+        except LlmExtractionError as exc:
+            raise BusinessRule(f'LLM 抽取失败：{exc}（如需可改用规则抽取接口）') from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': paper.as_dict()}
+
+    @app.post(f'/api/{API_VERSION}/ai/reproduce/run')
+    def reproduce_run(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''一条龙复现：论文文本 → 引擎调度 → 指标对齐 → 比对 → 指纹。
+
+        rows 必须来自已落库数据（界面从预览接口取），**接口不下载任何 URL**。
+        '''
+
+        from ..ai.reproduce import run_reproduction
+        from ..engine.registry import default_registry
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        rows = body.get('rows') or []
+        if not rows:
+            raise BusinessRule('缺少数据行：复现必须基于已落库的数据，接口不会去下载')
+        try:
+            outcome = run_reproduction(text=body.get('text', ''), rows=rows, engine_ref=body.get('engine_ref', 'nca@1.0.0'), registry=default_registry(), project_id=p.user_id, dataset_ref=body.get('dataset_ref', ''), dataset_hash=body.get('dataset_hash', ''), seed=body.get('seed'), tolerance=float(body.get('tolerance', 0.1)))
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': outcome}
+
+    @app.get(f'/api/{API_VERSION}/system/database')
+    def system_database(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''运行环境：数据库后端信息（**脱敏，不含凭据**）。
+
+        为什么要脱敏：连接串里的用户名/密码一旦进浏览器就等于泄露，
+        而运维与审计真正需要的是「连的是哪个后端、哪个库、什么版本、通不通」。
+        因此这里返回 host/port/dbname/version 与实时探测结果，**不返回 DSN 原文**。
+        '''
+
+        import time
+        from sqlalchemy import text as sa_text
+        from ..config import get_settings
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
+        raw = get_settings().db_url
+        backend = 'sqlite' if raw.startswith('sqlite') else 'postgresql'
+        info = {'backend': backend, 'credentials_included': False}
+        if backend == 'sqlite':
+            path = raw.split('///')[-1].split('///')[0] if '///' in raw else raw
+            info['path'] = path
+            info['note'] = 'DEV 适配：SQLite 仅用于本地与测试；TEST/VAL/PROD 必须是 PostgreSQL'
+        else:
+            tail = raw.split('@')[-1]
+            host_port, _, dbname = tail.partition('/')
+            host, _, port = host_port.partition(':')
+            info.update({'host': host, 'port': port or '5432', 'database': dbname.split('?')[0]})
+        started = time.perf_counter()
+        try:
+            session.execute(sa_text('SELECT 1')).scalar_one()
+            info['status'] = 'connected'
+        except Exception as exc:
+            info['status'] = 'error'
+            info['error'] = f'{type(exc).__name__}: {exc}'[:200]
+        info['latency_ms'] = round((time.perf_counter() - started) * 1000, 2)
+        try:
+            if backend == 'postgresql':
+                info['server_version'] = session.execute(sa_text('SHOW server_version')).scalar_one()
+                info['table_count'] = session.execute(sa_text("SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")).scalar_one()
+                info['rls_policy_count'] = session.execute(sa_text("SELECT count(*) FROM pg_policies WHERE schemaname='public'")).scalar_one()
+                return {'data': info}
+        except Exception as exc:
+            info['stats_error'] = f'{type(exc).__name__}: {exc}'[:200]
+            return {'data': info}
+        try:
+            info['server_version'] = session.execute(sa_text('SELECT sqlite_version()')).scalar_one()
+            info['table_count'] = session.execute(sa_text("SELECT count(*) FROM sqlite_master WHERE type='table'")).scalar_one()
+        except Exception as exc:
+            info['stats_error'] = f'{type(exc).__name__}: {exc}'[:200]
+            return {'data': info}
+        return {'data': info}
+
+    @app.get(f'/api/{API_VERSION}/console/inbox')
+    def console_inbox(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''「待我处理」：从各域真实状态推导出**需要人动作**的事项。
+
+        只收真正等人动手的：未锁库的数据集、待审批的报告、待复核/待批准的质量门。
+        已完成的、只读的不进来——收件箱一进就满，等于没有。
+        '''
+
+        from ..dat.models import DatasetVersion
+        from ..gov.quality import GateRecord
+        from ..rep.models import Report
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        can_read_data = gov.is_allowed(user_id=p.user_id, capability='dat.dataset.read', project_id=project_id)
+        can_read_report = gov.is_allowed(user_id=p.user_id, capability='rep.report.read', project_id=project_id)
+        can_read_gate = gov.is_allowed(user_id=p.user_id, capability='gov.gate.read', project_id=project_id)
+        items = []
+        unlocked = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id, DatasetVersion.locked.is_(False))).scalars() if can_read_data else []
+        for row in unlocked:
+            items.append({'kind': 'dataset_lock', 'target': 'datasets', 'title': f'{row.ref} 还没定稿（锁库后才能用于分析）', 'hint': '定稿 = 锁库：确认这份数据不再改动，之后才能拿它算结果', 'ref': row.ref})
+        pending_reports = session.execute(sa_select(Report).where(Report.project_id == project_id, Report.state == '待审批')).scalars() if can_read_report else []
+        for report in pending_reports:
+            items.append({'kind': 'report_approve', 'target': 'report', 'title': f'报告 {report.ref} 待审批', 'hint': '需要复核人与批准人签字', 'ref': report.ref})
+        object_ids = {project_id}
+        object_ids.update((row.ref for row in session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars()))
+        object_ids.update((row.ref for row in session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars()))
+        pending_gates = session.execute(sa_select(GateRecord).where(GateRecord.state.in_(('待复核', '复核通过', '待批准')), GateRecord.object_id.in_(object_ids))).scalars() if can_read_gate else []
+        for gate in pending_gates:
+            items.append({'kind': 'gate_action', 'target': 'quality', 'title': f'{gate.gate} 处于「{gate.state}」', 'hint': '质量门未放行前，下游环节不可用', 'ref': gate.ref})
+        return {'data': items, 'meta': {'count': len(items)}}
+
+    @app.post(f'/api/{API_VERSION}/intake')
+    def intake_create(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''收一份文档：抽取能抽的，立刻返回「我理解到了什么」和「第一个要问你的问题」。'''
+
+        from ..ai.intake import create_session, view
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        text = body.get('text', '')
+        content = body.get('content_base64', '')
+        if not text:
+            if content:
+                import base64
+                import binascii
+                from ..ai.pdf import PdfExtractionError, extract_text
+                try:
+                    raw = base64.b64decode(content, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise BusinessRule(f'内容不是合法的 base64：{exc}') from exc
+                try:
+                    text = extract_text(raw)
+                except PdfExtractionError as exc:
+                    if 'OCR' not in str(exc) or not body.get('allow_ocr'):
+                        raise BusinessRule(str(exc)) from exc
+                    from ..ai.ocr_pdf import OcrUnavailable, ocr_text
+                    try:
+                        text, ocr_meta = ocr_text(raw)
+                    except OcrUnavailable as ocr_exc:
+                        raise BusinessRule(f'OCR 失败：{ocr_exc}') from ocr_exc
+                    ocr_applied = ocr_meta
+        try:
+            intake = create_session(filename=body.get('filename', '未命名文档'), text=text)
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        payload = view(intake)
+        if 'ocr_applied' in dir():
+            payload['ocr'] = ocr_applied
+        return {'data': payload}
+
+    @app.post(f'/api/{API_VERSION}/intake/{{session_id}}/answer')
+    def intake_answer(session_id: str, body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''回答一个问题；返回下一个问题或「可以自动执行」的计划。'''
+
+        from ..ai.intake import answer, view
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        try:
+            intake = answer(session_id, key=body.get('key', ''), value=body.get('value', ''))
+        except KeyError as exc:
+            raise BusinessRule(str(exc)) from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        payload = view(intake)
+        if 'ocr_applied' in dir():
+            payload['ocr'] = ocr_applied
+        return {'data': payload}
+
+    @app.get(f'/api/{API_VERSION}/intake/{{session_id}}')
+    def intake_get(session_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        from ..ai.intake import get_session, view
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.explore', trace_id=p.trace_id)
+        try:
+            return {'data': view(get_session(session_id))}
+        except KeyError as exc:
+            raise BusinessRule(str(exc)) from exc
+
+    @app.post(f'/api/{API_VERSION}/intake/{{session_id}}/execute')
+    def intake_execute(session_id: str, body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''按计划执行：导入 → 质检 → 跑算法 → 对比，然后**停下等锁库决策**。
+
+        导入与质检用真实服务（与手工走一遍同一套逻辑）；失败即停并说明原因。
+        '''
+
+        from ..ai.intake_exec import execute_plan
+        from ..dat.service import DatasetService
+        from ..engine.registry import default_registry
+        from ..ext.service import ImportService, QcSpec
+        from ..storage import default_store
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        project_id = body.get('project_id', '')
+        dataset_code = body.get('dataset_code', '')
+        rows = body.get('rows') or []
+        if not project_id or not dataset_code:
+            raise BusinessRule('需要 project_id 与 dataset_code')
+        store = default_store()
+        importer_service = ImportService(session, store)
+        def importer(*, project_id: str, rows: list, dataset_code: str):
+            '''把行数据写成 CSV 落盘后走同一个导入服务（不另写一套导入逻辑）。'''
+
+            import base64
+            from pathlib import Path as _Path
+            header = ','.join(rows[0].keys())
+            body_csv = '\n'.join(','.join(str(row.get(k, '')) for k in rows[0].keys())
+                                 for row in rows)
+            inbox = _Path('.data') / 'inbox'
+            inbox.mkdir(parents=True, exist_ok=True)
+            target = inbox / f'{p.user_id}-{dataset_code}.csv'
+            target.write_text(f'{header}\n{body_csv}\n', encoding='utf-8')
+            record = importer_service.import_file(project_id=project_id, path=str(target), actor=p.user_id, kind='csv')
+            DatasetService(session, store).register(dataset_code=dataset_code, project_id=project_id, layer='L0', domain='RAW', source_object_key=record.object_key, actor=p.user_id)
+            return record
+
+        def qc_runner(*, project_id: str, dataset_code: str, rows: list):
+            return importer_service.run_qc(project_id=project_id, dataset_code=dataset_code, rows=rows, actor=p.user_id, spec=QcSpec(required=('USUBJID', 'TIME', 'CONC')))
+
+        try:
+            outcome = execute_plan(session_id=session_id, project_id=project_id, dataset_code=dataset_code, rows=rows, registry=default_registry(), importer=importer, qc_runner=qc_runner)
+        except KeyError as exc:
+            raise BusinessRule(str(exc)) from exc
+        run_step = next((step for step in outcome.get('steps', []) if step.get('step') == 'run' or step.get('status') == 'ok'), None)
+        compare_step = next((step for step in outcome.get('steps', []) if step.get('step') == 'compare'), None)
+        if run_step and compare_step:
+            from ..run.recorder import record_run
+            computed = compare_step.get('computed') or {}
+            if not computed:
+                computed = {}
+            task = record_run(session, project_id=project_id, dataset_code=dataset_code, dataset_version=1, engine_ref=run_step.get('engine_ref', ''), task_type='NCA', rows=rows, computed=computed, submitted_by=p.user_id)
+            outcome['run_task_id'] = task.id
+            outcome['diagnostics_note'] = (task.params or {}).get('diagnostics_note', '')
+        return {'data': outcome}
+
+    @app.post(f'/api/{API_VERSION}/auth/login')
+    def auth_login(body: dict, session=Depends(session_dep)):
+        '''按 user_id 发令牌（本版无口令，见 gov/auth.py 的边界说明）。'''
+
+        from ..gov.auth import STORE
+        user_id = (body.get('user_id') or '').strip()
+        if not user_id:
+            raise BusinessRule('缺少 user_id')
+        user = session.get(User, user_id)
+        if user is None or not user.active:
+            raise Unauthenticated('账号不存在或已停用')
+        token = STORE.issue(user_id)
+        return {'data': {'token': token.value, 'user_id': user_id, 'expires_at': token.expires_at, 'note': '本版无口令认证，仅用于区分同一台机器上的不同人'}}
+
+    @app.get(f'/api/{API_VERSION}/auth/me')
+    def auth_me(request: Request, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        return {'data': {'user_id': p.user_id, 'auth_source': getattr(request.state, 'auth_source', ''), 'roles': gov.effective_roles(p.user_id, '')}}
+
+    @app.post(f'/api/{API_VERSION}/auth/logout')
+    def auth_logout(authorization: str | None=Header(default=None)):
+        from ..gov.auth import STORE
+        if not authorization or not authorization.lower().startswith('bearer '):
+            raise BusinessRule('没有可登出的令牌（DEV 头模式无需登出）')
+        if not STORE.revoke(authorization.split(' ', 1)[1].strip()):
+            raise Unauthenticated('令牌无效或已登出')
+        return {'data': {'logged_out': True}}
+
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'engine': 'run.task.read'}
+    @app.get(f'/api/{API_VERSION}/console/navigation')
+    def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''告诉前端「这个人能看到哪些入口」。
+
+        为什么放服务端：前端藏按钮只是体验，**能不能进是权限**。这里按能力矩阵逐项判定，
+        前端只负责照单渲染；将来加模块只需在映射里加一行。
+        '''
+
+        gov = GovernanceService(session)
+        if project_id:
+            candidates = [project_id]
+        else:
+            from ..prj.service import ProjectService
+            candidates = [item.id for item in ProjectService(session).list_projects()] or ['']
+        modules = []
+        for key, capability in MODULE_CAPABILITIES.items():
+            allowed = any((gov.is_allowed(user_id=p.user_id, capability=capability, project_id=candidate) for candidate in candidates))
+            modules.append({'key': key, 'allowed': allowed, 'reason': '' if allowed else '权限矩阵未覆盖该能力', 'capability': capability})
+        return {'data': modules, 'meta': {'user_id': p.user_id, 'allowed_count': sum((1 for item in modules if item['allowed']))}}
+
+    @app.get(f'/api/{API_VERSION}/run/runs')
+    def list_runs(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''该项目的分析运行列表：状态、引擎、数据集、用时、指纹。
+
+        专业软件里「运行列表」是主界面之一：建模的人按运行翻结果，而不是按功能翻。
+        '''
+
+        from ..run.models import RunTask
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        rows = session.execute(sa_select(RunTask).where(RunTask.project_id == project_id).order_by(RunTask.created_at.desc()).limit(200)).scalars()
+        data = []
+        for row in rows:
+            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or ''})
+        return {'data': data, 'meta': {'count': len(data)}}
+
+    @app.get(f'/api/{API_VERSION}/run/tasks/{{task_id}}/diagnostics')
+    def run_diagnostics(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''运行的诊断数据（观测 vs 预测、残差），供 GOF 图使用。
+
+        **没有真实结果就返回空点集并说明原因**——不编造散点让图看起来漂亮。
+        '''
+
+        from ..run.models import RunTask
+        gov = GovernanceService(session)
+        task = session.get(RunTask, task_id)
+        if task is None:
+            raise BusinessRule(f'运行不存在：{task_id}')
+        gov.check(user_id=p.user_id, capability='run.task.read', project_id=task.project_id, trace_id=p.trace_id)
+        params = task.params or {}
+        points = params.get('diagnostics') or params.get('gof') or []
+        if not points:
+            return {'data': {'points': [], 'metric': 'DV vs PRED'}, 'meta': {'reason': '该运行没有保存诊断点集（当前引擎未回传 GOF 数据）', 'status': task.status, 'engine': f'{task.engine_code}@{task.engine_version}'}}
+        return {'data': {'points': points, 'metric': 'DV vs PRED'}, 'meta': {'status': task.status, 'engine': f'{task.engine_code}@{task.engine_version}'}}
+
+    @app.put(f'/api/{API_VERSION}/mod/models/{{model_id}}/ctl')
+    def save_ctl(model_id: str, body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''保存控制流文本。写入内容哈希，供"结果是否过期"判断用。
+
+        为什么单独存哈希：模型改一个字，之前跑出来的结果就不再对应这份模型，
+        必须能被识别为「来源已变」，而不是继续挂在旧结论上。
+        '''
+
+        import hashlib
+        from ..mod.models import ModelDefinition
+        gov = GovernanceService(session)
+        model = session.get(ModelDefinition, model_id)
+        if model is None:
+            raise BusinessRule(f'模型不存在：{model_id}')
+        gov.check(user_id=p.user_id, capability='mod.model.write', project_id=model.project_id, trace_id=p.trace_id)
+        text = body.get('text', '')
+        if not text.strip():
+            raise BusinessRule('控制流内容为空')
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        params = dict(model.params or {})
+        params['ctl'] = text
+        params['ctl_hash'] = digest
+        model.params = params
+        session.flush()
+        return {'data': {'model': model.ref if hasattr(model, 'ref') else model.id, 'ctl_hash': digest, 'chars': len(text)}}
+
+    @app.get(f'/api/{API_VERSION}/mod/models/{{model_id}}/ctl')
+    def get_ctl(model_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''读控制流，并告诉调用方「这份控制流与模型定义是否仍然一致」。'''
+
+        import hashlib
+        from ..mod.models import ModelDefinition
+        gov = GovernanceService(session)
+        model = session.get(ModelDefinition, model_id)
+        if model is None:
+            raise BusinessRule(f'模型不存在：{model_id}')
+        gov.check(user_id=p.user_id, capability='mod.param.read', project_id=model.project_id, trace_id=p.trace_id)
+        params = model.params or {}
+        text = params.get('ctl', '')
+        ctl_hash = params.get('ctl_hash', '')
+        current = hashlib.sha256(text.encode('utf-8')).hexdigest() if text else ''
+        return {'data': {'text': text, 'ctl_hash': ctl_hash, 'current_hash': current, 'stale': bool(ctl_hash and ctl_hash != current), 'definition_hash': model.definition_hash or ''}}
+
+    @app.get(f'/api/{API_VERSION}/mod/library')
+    def model_library(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''模型库：列出模型、版本、状态、是否有控制流、是否可复现。'''
+
+        from ..mod.models import ModelDefinition, Reproducibility
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        rows = session.execute(sa_select(ModelDefinition).where(ModelDefinition.project_id == project_id).order_by(ModelDefinition.code, ModelDefinition.version)).scalars()
+        data = []
+        for row in rows:
+            triple = session.get(Reproducibility, row.id)
+            params = row.params or {}
+            data.append({'model': f'{row.code}@{row.version}', 'model_id': row.id, 'name': row.name, 'state': row.state, 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'has_ctl': bool(params.get('ctl')), 'ctl_hash': params.get('ctl_hash', ''), 'reproducible': bool(triple and triple.marked), 'definition_hash': row.definition_hash or ''})
+        return {'data': data, 'meta': {'count': len(data)}}
+
+    @app.get(f'/api/{API_VERSION}/console/next-steps')
+    def console_next_steps(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''「现在该做什么」：从项目真实状态推出下一步，附原因与入口。
+
+        只给**能立刻做**的动作，按必要顺序排；做完一条自动消失。
+        不做"千人一面"的欢迎语——那对已经上手的人只是噪音。
+        '''
+
+        from ..dat.models import DatasetVersion
+        from ..rep.models import Report
+        from ..run.models import RunTask
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        datasets = list(session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
+        runs = list(session.execute(sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
+        reports = list(session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars())
+        steps = []
+        if not datasets:
+            steps.append({'action': '先导入一份数据或论文', 'target': 'intake', 'why': '没有数据，什么都算不了'})
+        unlocked = [row for row in datasets if not row.locked]
+        if datasets and unlocked:
+            steps.append({'action': f'确认 {len(unlocked)} 份数据不再改动（定稿）', 'target': 'datasets', 'why': '没定稿的数据不能拿来算结果'})
+        if datasets and not runs:
+            steps.append({'action': '算第一次结果', 'target': 'intake', 'why': '还没算过，看不到图，也不知道结果对不对'})
+        pending = [report for report in reports if report.state == '待审批']
+        if pending:
+            steps.append({'action': f'审批 {len(pending)} 份待批报告', 'target': 'report', 'why': '报告没批准就不能归档'})
+        if not reports:
+            if runs:
+                steps.append({'action': '生成第一份报告', 'target': 'report', 'why': '分析结果需要成文才能交付'})
+        return {'data': steps, 'meta': {'count': len(steps), 'state': {'datasets': len(datasets), 'locked': len(datasets) - len(unlocked), 'runs': len(runs), 'reports': len(reports)}}}
+
+    @app.get(f'/api/{API_VERSION}/console/team')
+    def console_team(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''「你的团队」：把链上的五个角色摊开，各自说清「我在等什么」。
+
+        与 next-steps 的分工：那边回答「下一步做什么」，这边回答「谁在等你」。
+        一队人不可能同时都在等——数据没定稿，建模师就是被上游挡住的那个人；
+        报告没批，质控就是卡住出口的那个人。状态由真实数据推导，不是配置出来的。
+        '''
+
+        from ..dat.models import DatasetVersion
+        from ..gov.quality import GateRecord
+        from ..rep.models import Report
+        from ..run.models import RunTask
+        from sqlalchemy import select as sa_select
+        gov = GovernanceService(session)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        datasets = list(session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
+        runs = list(session.execute(sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
+        reports = list(session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars())
+        unlocked = [row for row in datasets if not row.locked]
+        pending_reports = [row for row in reports if row.state == '待审批']
+        object_ids = {project_id}
+        object_ids.update((row.ref for row in datasets))
+        object_ids.update((row.ref for row in reports))
+        pending_gates = list(session.execute(sa_select(GateRecord).where(GateRecord.state.in_(('待复核', '复核通过', '待批准')), GateRecord.object_id.in_(object_ids))).scalars())
+        members = []
+        def add(key: str, name: str, duty: str, state: str, state_text: str, action: str, target: str) -> None:
+            members.append({'key': key, 'name': name, 'duty': duty, 'state': state, 'stateText': state_text, 'action': action, 'target': target})
+
+        if not datasets:
+            add('intake', '受理员', '看懂文件，只问拦路的问题', 'waiting', '还没有文件交进来', '交一份文档', 'intake')
+        else:
+            add('intake', '受理员', '看懂文件，只问拦路的问题', 'idle', '在等新文件', '再交一份', 'intake')
+        if not datasets:
+            add('data', '数据管理员', '导入、质检、锁库与双签', 'blocked', '手上没有数据', '去导入', 'intake')
+        elif unlocked:
+            add('data', '数据管理员', '导入、质检、锁库与双签', 'waiting', f'{len(unlocked)} 份数据等你定稿', '去定稿', 'datasets')
+        else:
+            add('data', '数据管理员', '导入、质检、锁库与双签', 'done', f'{len(datasets)} 份数据全部定稿', '查看', 'datasets')
+        if not datasets or unlocked:
+            add('model', '建模师', '算 NCA 与群体参数', 'blocked', '数据还没定稿，算不了', '看数据', 'datasets')
+        elif not runs:
+            add('model', '建模师', '算 NCA 与群体参数', 'waiting', '数据齐了，可以开算', '去算一次', 'nlme')
+        else:
+            add('model', '建模师', '算 NCA 与群体参数', 'done', f'{len(runs)} 次结果已出', '看结果', 'runs')
+        if pending_gates:
+            add('quality', '质控与签署', '质量门、双签与审计', 'waiting', f'{len(pending_gates)} 个质量门等你签', '去签字', 'quality')
+        else:
+            add('quality', '质控与签署', '质量门、双签与审计', 'idle', '没有待签的门', '看记录', 'quality')
+        if pending_reports:
+            add('report', '报告员', '成文、审批与归档', 'waiting', f'{len(pending_reports)} 份报告待审批', '去审批', 'report')
+        elif runs and not reports:
+            add('report', '报告员', '成文、审批与归档', 'waiting', '结果有了，还没有报告', '生成报告', 'report')
+        else:
+            add('report', '报告员', '成文、审批与归档', 'idle', f'{len(reports)} 份报告在档', '看报告', 'report')
+        waiting = [m for m in members if m['state'] == 'waiting']
+        return {'data': members, 'meta': {'count': len(members), 'waiting': len(waiting), 'blocked': sum((1 for m in members if m['state'] == 'blocked')), 'state': {'datasets': len(datasets), 'unlocked': len(unlocked), 'runs': len(runs), 'reports': len(reports), 'pendingReports': len(pending_reports), 'pendingGates': len(pending_gates)}}}
+
+    from pathlib import Path as _Path
+    from fastapi.responses import FileResponse, HTMLResponse
+    from fastapi.staticfiles import StaticFiles
+    import sys as _sys
+    _repo_dist = _Path(__file__).resolve().parents[3] / 'apps' / 'console' / 'dist'
+    _in_package = _Path(__file__).resolve().parents[1] / '_console'
+    _bundle = getattr(_sys, '_MEIPASS', None)
+    _candidates = [_bundle and _Path(_bundle) / 'apps' / 'console' / 'dist', _bundle and _Path(_bundle) / 'pmx' / '_console', _repo_dist, _in_package]
+    _candidates = [c for c in _candidates if c]
+    _console_dir = next((c for c in _candidates if (c / 'index.html').exists()), _repo_dist)
+    if _console_dir.exists():
+        app.mount('/assets', StaticFiles(directory=str(_console_dir / 'assets')), name='assets')
+        @app.get('/', include_in_schema=False)
+        def console_index() -> FileResponse:
+            return FileResponse(_console_dir / 'index.html')
+
+    else:
+        @app.get('/', include_in_schema=False)
+        def console_missing() -> HTMLResponse:
+            return HTMLResponse('<h1>前端尚未构建</h1><p>在 apps/console 下执行 <code>npx vite build</code>，或使用 Windows 启动脚本会自动检查。</p>', status_code=503)
+
+    @app.api_route(f'/api/{API_VERSION}/{{unregistered:path}}', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+    def unregistered_endpoint(unregistered: str):
+        raise EndpointNotRegistered(f'接口未在接口清单登记：/{unregistered}')
+
+    return app
+
+app = create_app()

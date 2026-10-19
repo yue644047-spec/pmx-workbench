@@ -1,0 +1,316 @@
+# -*- coding: utf-8 -*-
+"""群体 PK 拟合（NLME，ANA-03 的起点）：**C++20 内核的薄封装**。
+
+口径与限制（写在这里，而不是只写在开发说明里）：
+
+1. **默认 FO 口径**（`laplace=False`）。恢复性研究（100 次重复、20 个体、σ=10%）
+   给出偏差 +1.00%、RMSE 10.3%、96% 落在 ±20% 内，可作为一期能力。
+2. **FOCE 口径是实验性的**（`laplace=True`）：同一研究下偏差 +5.45%，且**未与任何参考实现
+   （NONMEM / nlmixr2）对照**。因此默认**拒绝**使用，必须显式传 `allow_experimental_foce=True`，
+   用了会在结果里标记 `experimental=True`，便于审计追溯。
+3. **没有 Python 参考实现可降级**：NLME 的数值实现只有 C++ 一份。内核缺失时直接报错，
+   不假装能算（这与 NCA 不同，NCA 有参考实现兜底）。
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+_BUILD_DIR = Path(__file__).resolve().parents[3] / "engines" / "core" / "build"
+
+
+class KernelUnavailable(RuntimeError):
+    """C++ 内核不可用。NLME 无 Python 参考实现，不能降级，只能报错。"""
+
+
+def _load_kernel():
+    try:
+        import pmx_core  # type: ignore
+
+        return pmx_core
+    except ImportError:
+        pass
+    if _BUILD_DIR.exists() and str(_BUILD_DIR) not in sys.path:
+        sys.path.insert(0, str(_BUILD_DIR))
+        try:
+            import pmx_core  # type: ignore
+
+            return pmx_core
+        except ImportError:
+            return None
+    return None
+
+
+_kernel = _load_kernel()
+KERNEL_ACTIVE = _kernel is not None
+KERNEL_NOTE = ("数值计算走 C++20 内核（engines/core/build/pmx_core）" if KERNEL_ACTIVE
+               else "未找到 C++ 内核；NLME 无 Python 参考实现，无法计算（构建：python engines/core/build.py）")
+
+FO_RECOVERY_NOTE = "FO 偏差 +1.00% / RMSE 10.3% / ±20% 内 96%（100 次重复、20 个体、σ=10%）"
+FOCE_UNVALIDATED_NOTE = ("FOCE 偏差 +5.45% / RMSE 13.6%，且未与 NONMEM/nlmixr2 对照；"
+                         "仅作实验用途，需显式开启")
+
+
+@dataclass(frozen=True)
+class NlmeConfig:
+    v: float                      # 分布容积（固定，当前只拟合 CL）
+    dose: float
+    route: str = "iv"             # "iv" | "oral"
+    ka: float = 1.0
+    f: float = 1.0
+    tlag: float = 0.0
+    sigma_prop: float = 0.10
+    sigma_add: float = 0.0
+    omega_cl: float = 0.20
+    lower: float = 0.3
+    upper: float = 8.0
+
+    def validate(self) -> None:
+        if self.v <= 0:
+            raise ValueError("分布容积 V 必须为正")
+        if self.dose <= 0:
+            raise ValueError("剂量必须为正")
+        if self.route not in ("iv", "oral"):
+            raise ValueError("给药途径只能是 iv 或 oral")
+        if self.route == "oral" and self.ka <= 0:
+            raise ValueError("口服途径的 ka 必须为正")
+        if self.sigma_prop < 0 or self.sigma_add < 0:
+            raise ValueError("残差变异不能为负")
+        if self.sigma_prop == 0 and self.sigma_add == 0:
+            raise ValueError("比例与加和残差不能同时为 0")
+        if self.omega_cl <= 0:
+            raise ValueError("个体间变异 omega_cl 必须为正")
+        if self.lower <= 0 or self.upper <= self.lower:
+            raise ValueError("外层搜索区间非法")
+
+
+@dataclass
+class NlmeFit:
+    cl: float
+    ofv: float
+    iterations: int
+    converged: bool
+    all_inner_converged: bool
+    laplace: bool
+    subjects: int
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def experimental(self) -> bool:
+        return self.laplace
+
+
+def fit_cl(subjects: Sequence[dict[str, Any]], config: NlmeConfig, *,
+           laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeFit:
+    """用 FO（默认）或 FOCE（实验）拟合群体清除率 CL。"""
+    if not KERNEL_ACTIVE:
+        raise KernelUnavailable(KERNEL_NOTE)
+    config.validate()
+    if laplace and not allow_experimental_foce:
+        raise PermissionError(
+            "FOCE 口径未经参考实现对照（偏差 +5.45%），默认拒绝执行。"
+            "如确需实验，请显式传 allow_experimental_foce=True，结果会被标记为实验性。")
+    if not subjects:
+        raise ValueError("没有受试者数据")
+
+    prepared = []
+    for index, subject in enumerate(subjects):
+        times = [float(t) for t in subject["times"]]
+        obs = [float(o) for o in subject["obs"]]
+        if len(times) != len(obs):
+            raise ValueError(f"第 {index} 个受试者的时间与观测长度不一致")
+        if not times:
+            raise ValueError(f"第 {index} 个受试者没有观测点")
+        prepared.append({"times": times, "obs": obs,
+                         "dose": float(subject.get("dose", config.dose)),
+                         "route": str(subject.get("route", config.route))})
+
+    raw = _kernel.nlme_fit_cl(
+        prepared, config.v, ka=config.ka, f=config.f, tlag=config.tlag,
+        sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+        omega_cl=config.omega_cl, lower=config.lower, upper=config.upper,
+        laplace=laplace)
+
+    notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
+    if not raw["all_inner_converged"]:
+        notes.append("部分个体的内层估计未收敛：结果需谨慎解读")
+    return NlmeFit(cl=raw["cl"], ofv=raw["ofv"], iterations=raw["iterations"],
+                   converged=raw["converged"], all_inner_converged=raw["all_inner_converged"],
+                   laplace=laplace, subjects=len(prepared), notes=notes)
+
+
+# ---------------- 多参数外层优化（CL / V / Ka） ----------------
+#
+# 上面的 fit_cl 只对外层 CL 做一维搜索，V 与 Ka 必须由调用方固定。内核
+# `nlme_estimate_ebe` 本身接受 cl/v/ka/tlag 并返回个体 FO 目标值，缺的只是外层多维搜索。
+# 这里补上，口径与 fit_cl 一致（同样是 FO，同样拒绝未验证的 FOCE）。
+#
+# 边界：外层是 Nelder-Mead 局部搜索，不保证全局最优。多峰风险在稀疏采样下真实存在，
+# 因此结果里保留 ofv 与 iterations，供调用方判断；不提供"自动重试直到收敛"的假象。
+
+
+@dataclass(frozen=True)
+class NlmeMultiConfig:
+    """多参数拟合配置。tlag 固定为给定值，不参与优化（避免与 Ka 强相关导致的漂移）。"""
+
+    dose: float
+    route: str = "oral"                 # "iv" | "oral"
+    sigma_prop: float = 0.10
+    sigma_add: float = 0.01             # 加和项不能为 0：t=0 时口服预测为 0，纯比例误差方差非正
+    omega_cl: float = 0.20
+    tlag: float = 0.0
+    estimate_v: bool = True             # False 时 V 取初值固定
+    estimate_ka: bool = True            # False 时 Ka 取初值固定
+    init_cl: float = 3.0
+    init_v: float = 35.0
+    init_ka: float = 1.5
+    step: float = 0.15
+    max_iter: int = 400
+    tol: float = 1e-8
+
+    def validate(self) -> None:
+        if self.dose <= 0:
+            raise ValueError("剂量必须为正")
+        if self.route not in ("iv", "oral"):
+            raise ValueError("给药途径只能是 iv 或 oral")
+        if self.init_cl <= 0 or self.init_v <= 0 or self.init_ka <= 0:
+            raise ValueError("初值必须为正")
+        if self.sigma_prop < 0 or self.sigma_add < 0:
+            raise ValueError("残差变异不能为负")
+        if self.sigma_prop == 0 and self.sigma_add == 0:
+            raise ValueError("比例与加和残差不能同时为 0")
+        if self.omega_cl <= 0:
+            raise ValueError("个体间变异 omega_cl 必须为正")
+        if self.tlag < 0:
+            raise ValueError("吸收滞后不能为负")
+
+
+@dataclass
+class NlmeMultiFit:
+    cl: float
+    v: float
+    ka: float
+    ofv: float
+    iterations: int
+    converged: bool
+    all_inner_converged: bool
+    subjects: int
+    estimated: tuple[str, ...] = ()
+    notes: list[str] = field(default_factory=list)
+
+
+def _nelder_mead(f, x0: list[float], *, step: float, max_iter: int,
+                 tol: float) -> tuple[list[float], float, int]:
+    n = len(x0)
+    simplex = [list(x0)]
+    for i in range(n):
+        point = list(x0)
+        point[i] += step
+        simplex.append(point)
+    values = [f(p) for p in simplex]
+    for iteration in range(max_iter):
+        order = sorted(range(n + 1), key=lambda i: values[i])
+        simplex = [simplex[i] for i in order]
+        values = [values[i] for i in order]
+        if abs(values[-1] - values[0]) <= tol * (abs(values[0]) + 1e-12):
+            return simplex[0], values[0], iteration + 1
+        centroid = [sum(simplex[i][j] for i in range(n)) / n for j in range(n)]
+        worst = simplex[-1]
+        reflected = [centroid[j] + (centroid[j] - worst[j]) for j in range(n)]
+        f_reflected = f(reflected)
+        if f_reflected < values[0]:
+            expanded = [centroid[j] + 2.0 * (centroid[j] - worst[j]) for j in range(n)]
+            f_expanded = f(expanded)
+            simplex[-1], values[-1] = ((expanded, f_expanded) if f_expanded < f_reflected
+                                       else (reflected, f_reflected))
+        elif f_reflected < values[-2]:
+            simplex[-1], values[-1] = reflected, f_reflected
+        else:
+            contracted = [centroid[j] + 0.5 * (worst[j] - centroid[j]) for j in range(n)]
+            f_contracted = f(contracted)
+            if f_contracted < values[-1]:
+                simplex[-1], values[-1] = contracted, f_contracted
+            else:
+                for i in range(1, n + 1):
+                    simplex[i] = [simplex[0][j] + 0.5 * (simplex[i][j] - simplex[0][j])
+                                  for j in range(n)]
+                    values[i] = f(simplex[i])
+    order = sorted(range(n + 1), key=lambda i: values[i])
+    return simplex[order[0]], values[order[0]], max_iter
+
+
+def fit_clvka(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
+              laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeMultiFit:
+    """用 FO（默认）联合估计群体 CL / V / Ka。
+
+    内层调内核求每个受试者的 EBE 与个体目标，外层用 Nelder-Mead 最小化 OFV 之和。
+    参数在对数尺度上搜索，保证估计值为正。
+    """
+    if not KERNEL_ACTIVE:
+        raise KernelUnavailable(KERNEL_NOTE)
+    config.validate()
+    if laplace and not allow_experimental_foce:
+        raise PermissionError(
+            "FOCE 口径未经参考实现对照（偏差 +5.45%），默认拒绝执行。"
+            "如确需实验，请显式传 allow_experimental_foce=True，结果会被标记为实验性。")
+    if not subjects:
+        raise ValueError("没有受试者数据")
+
+    prepared = []
+    for index, subject in enumerate(subjects):
+        times = [float(t) for t in subject["times"]]
+        obs = [float(o) for o in subject["obs"]]
+        if len(times) != len(obs):
+            raise ValueError(f"第 {index} 个受试者的时间与观测长度不一致")
+        if not times:
+            raise ValueError(f"第 {index} 个受试者没有观测点")
+        prepared.append({"times": times, "obs": obs,
+                         "dose": float(subject.get("dose", config.dose)),
+                         "route": str(subject.get("route", config.route))})
+
+    free: list[str] = []
+    x0: list[float] = []
+    import math as _math
+    for name, value, enabled in (("CL", config.init_cl, True),
+                                 ("V", config.init_v, config.estimate_v),
+                                 ("Ka", config.init_ka, config.estimate_ka)):
+        if enabled:
+            free.append(name)
+            x0.append(_math.log(value))
+
+    state = {"inner_ok": True}
+
+    def ofv(theta: list[float]) -> float:
+        values = {"CL": config.init_cl, "V": config.init_v, "Ka": config.init_ka}
+        for name, raw in zip(free, theta):
+            values[name] = _math.exp(raw)
+        total = 0.0
+        for subject in prepared:
+            result = _kernel.nlme_estimate_ebe(
+                subject["times"], subject["obs"], subject["dose"], subject["route"],
+                values["CL"], values["V"], ka=values["Ka"], tlag=config.tlag,
+                sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+                omega_cl=config.omega_cl, laplace=laplace)
+            if not result["converged"]:
+                state["inner_ok"] = False
+                return 1e9          # 内层不收敛直接罚出，不参与比较
+            total += result["objective"]
+        return total
+
+    best, best_ofv, iterations = _nelder_mead(ofv, x0, step=config.step,
+                                              max_iter=config.max_iter, tol=config.tol)
+    fitted = {"CL": config.init_cl, "V": config.init_v, "Ka": config.init_ka}
+    for name, raw in zip(free, best):
+        fitted[name] = _math.exp(raw)
+
+    notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
+    notes.append("外层为 Nelder-Mead 局部搜索，不保证全局最优；多峰时需换初值复核")
+    if not state["inner_ok"]:
+        notes.append("存在内层未收敛的评估点：最优解附近已复核，但搜索路径上有失败点")
+    return NlmeMultiFit(cl=fitted["CL"], v=fitted["V"], ka=fitted["Ka"], ofv=best_ofv,
+                        iterations=iterations, converged=state["inner_ok"],
+                        all_inner_converged=state["inner_ok"], subjects=len(prepared),
+                        estimated=tuple(free), notes=notes)

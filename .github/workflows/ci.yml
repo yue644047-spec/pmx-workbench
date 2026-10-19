@@ -1,0 +1,166 @@
+name: pmx-workbench 门禁
+
+# PLT-06：把本地门禁（infra/ci/check.ps1）搬到流水线上，失败即阻断合并。
+# 与本地脚本口径一致：测试 → 组件准入与许可证 → 应用装配冒烟。
+# 本文件**从未在真实 CI 上跑过**（本机无 CI 环境），首次接入需核对 runner 镜像与 Python 版本。
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate-linux:
+    name: 门禁（Linux / Python 3.13）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 门禁 1/3 单元与集成测试
+        run: python -m pytest -q
+      - name: 门禁 2/3 组件准入与许可证
+        run: python infra/ci/license_gate.py
+      - name: 门禁 3/3 应用装配冒烟
+        env:
+          PYTHONPATH: src
+        run: python -c "from pmx.api.app import create_app; app=create_app(); print('routes:', len(app.routes))"
+      - name: 数据库脚本生成物校验（PLT-01）
+        run: python infra/db/gen_schema.py
+      - name: 生成物是否与仓库内一致（防止手改生成物）
+        run: git diff --exit-code -- infra/db/out
+
+  gate-windows:
+    name: 门禁（Windows / Python 3.13）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 本地门禁脚本（与开发机同一入口）
+        shell: pwsh
+        run: pwsh -File infra/ci/check.ps1
+
+  console:
+    name: 前端控制台（构建 + 首屏冒烟）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装前端依赖（npm，不用 pnpm：pnpm 会把未放行的构建脚本当硬错误）
+        working-directory: apps/console
+        run: npm ci --no-audit --no-fund
+      - name: 构建（构建失败即阻断）
+        working-directory: apps/console
+        run: npx vite build
+      - name: 后端依赖与基线
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: 起后端并灌演示数据
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m pmx.bootstrap
+          python -m uvicorn pmx.api.app:app --port 8000 &
+          sleep 8
+          python - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request("http://127.0.0.1:8000/api/v1/prj/projects",
+              data=json.dumps({"code": "P-CI", "name": "持续集成演示项目", "indication": "x",
+                               "region": "NMPA", "data_class": "受控", "owner_id": "u-o",
+                               "compliance_owner_id": "u-q"}).encode("utf-8"),
+              headers={"X-User-Id": "admin", "Content-Type": "application/json"})
+          print(urllib.request.urlopen(req, timeout=20).status)
+          PY
+      - name: 起前端
+        working-directory: apps/console
+        run: |
+          npx vite --port 5173 --host 127.0.0.1 &
+          sleep 10
+      - name: 前端端到端冒烟（真起服务 + 真开浏览器）
+        env:
+          PYTHONPATH: src
+          PMX_SOLO_MODE: "1"
+        run: python -m pytest tests/test_e2e_console.py -q
+
+      - name: 装 Chromium 并截图（首屏必须能渲染）
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+          python apps/console/screenshot.py docs/前端截图/ci.png
+      - name: 截图非空即视为渲染成功
+        run: test -s docs/前端截图/ci.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: console-screenshot
+          path: docs/前端截图/ci.png
+
+  kernel:
+    name: 共享内核（C++20 构建 + 双实现交叉验证）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装依赖（ziglang 自带 C++ 工具链，pybind11 提供头文件）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" ziglang pybind11
+      - name: 构建内核（失败即阻断：内核编不过等于没有引擎）
+        run: python engines/core/build.py
+      - name: 交叉验证与性能实验（收敛阶、轨迹一致、守恒性、性能下限）
+        run: python engines/core/experiments.py
+      - name: 内核测试必须真跑，不许静默跳过
+        run: |
+          python -m pytest tests/test_engine_kernel.py tests/test_nca_kernel.py -q
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "engines/core/build")
+          import pmx_core
+          print("pmx_core 载入成功：", pmx_core.__version__)
+          PY
+          # 若内核测试因"未构建"被跳过，上面这一步会失败（pmx_core 不存在），门禁即阻断
+      - name: 服务层 NCA 确认走 C++ 路径
+        env:
+          PYTHONPATH: src
+        run: python -c "from pmx.ana import nca; assert nca.KERNEL_ACTIVE, nca.KERNEL_NOTE; print(nca.KERNEL_NOTE)"
+
+  ocr-smoke:
+    name: OCR 冒烟（PaddleOCR，可选组）
+    runs-on: ubuntu-latest
+    continue-on-error: true          # OCR 组体积大；失败不阻断主门禁，但结果要看得见
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 安装 OCR 可选组
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,ocr]"
+      - name: 识别器可用性检查（缺后端或模型下载失败即在此暴露）
+        env:
+          PYTHONPATH: src
+        run: python -c "from pmx.ext.scan import PaddleOcrRecognizer; print('recognizer:', PaddleOcrRecognizer().version)"

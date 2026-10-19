@@ -21,8 +21,17 @@
 | 排版稿（网页） | `stage2/formatted-business-modern-v2.html` | 商务现代风模板排版，V2.0 对应版本 |
 | 排版稿（网页，V1.0） | `stage2/formatted-business-modern.html` | V1.0 对应版本 |
 | 设计取值表 | `stage2/design_tokens.json` | 颜色、字体、字号、间距、圆角等界面最小取值单位 |
-| Word 交付稿 | `stage3/...V2.0.docx`、`stage3/...docx` | 提交/评审用正式文档 |
+| Word 交付稿 | `stage3/定量药理学工作台技术方案（总体设计·功能级细化）.docx`、`stage3/...V2.0.docx`、`stage3/...docx` | 提交/评审用正式文档；技术方案 Word 稿 59 页，由 `scripts/techdoc/md2docx.py` 从 Markdown 生成 |
 | 实施工作计划（Excel） | `定量药理学工作台实施工作计划_P1-P4拆分_融入AI能力.xlsx` | 11 张表：WBS 任务总表（101 任务 / 42 列含 M1–M24 甘特）、AI 能力规划、里程碑与验收、波次交付物、团队分工矩阵（41 人）、风险与应对、AI-引擎融合、资源需求、数据来源等 |
+| 开发计划（执行视图） | `notes/定量药理学工作台-开发计划.md` | 由 `scripts/gen_devplan.py` 从 Excel 生成：**多智能体组织（8 个引擎 + 7 个支撑智能体，每个引擎一个智能体）**、智能体之间的硬前置与联合规则、关键链与并行块、101 项任务按执行顺序重排（30 个工作包）、质量门与里程碑、开工清单、TODO 板（计划树）映射 |
+| 技术方案（总体设计 · 功能级细化） | `notes/定量药理学工作台技术方案.md` | 95 个功能点逐条卡片化（做什么／输入→处理→输出／数据与接口／异常与边界／留痕与合规／落点），含 8 个引擎技术设计与验证指标、AI 能力、接口与平台底座、实施映射与风险；由 `scripts/techdoc/assemble.py` 从 `scripts/techdoc/` 片段拼装 |
+| 技术方案实施工作计划 | `notes/定量药理学工作台技术方案实施工作计划.md`、`定量药理学工作台技术方案实施工作计划.xlsx` | 按技术方案 V2.0 拆出的派工计划：111 项任务（95 功能点 + 10 引擎 + 6 验证）＋ 323 条执行级子步骤；任务带主责/协作智能体、波次、前置、交付物、验收判据、质量门、可回溯到《开发计划》的设计任务号；由 `scripts/techdoc/gen_workplan.py` 从 V2.0 docx 生成 |
+| 应用服务层代码（S1 场景链首段已通） | `src/pmx/`、`tests/`、`infra/ci/` | 治理域（GOV-01/02/06）＋ 项目域（PRJ-01/02/03）＋ 接口层（API-01/03）＋ **数据抽取域（EXT-01/02/03/05：XPT/CSV/Excel 导入、分片断点续传、质量校验规则集）** ＋ **数据集域（DAT-01/03：版本只增不改、跨项目拦截、QG2 双签锁库）**；45 个 pytest 用例逐条断言技术方案验收标准；本地门禁 `infra/ci/check.ps1`（测试＋许可证白名单＋装配冒烟） |
+| 第三方组件清单（逐个归集） | `notes/定量药理学工作台-第三方组件清单.md`、`定量药理学工作台-第三方组件清单.csv`、`infra/ci/components.json` | 把 V2.1 里出现的第三方组件逐个归集为 28 项：允许的基础设施 17、仅作对标基准 4（NONMEM/nlmixr/SciPy/SUNDIALS，只用来对答案）、禁止 2（商业数值库、外部 AI API）、对外接口支持 1（R 是客户端语言不是依赖）、文档未点名的缺口 4；「出处」列由脚本扫描文档自动带出；由 `scripts/techdoc/gen_components.py` 生成，门禁 `license_gate.py` 据此拦截未登记依赖 |
+| 算法出处与参考实现依赖 | `notes/定量药理学工作台-算法出处与参考实现依赖.md`、`定量药理学工作台-算法出处与参考实现依赖.csv` | 逐引擎（NCA/NLME/共享内核/优化/PBPK/PBBM/贝叶斯/QSP及三个组合覆盖域）列出 23 条算法的原始文献、公开参考实现及其依赖、自研判定；每条标「已核对（附链接）」或「通行认知（待核对原文）」，前者 8 条；由 `scripts/techdoc/gen_algorithm_sources.py` 生成 |
+| AI 网关（口径变更后新增） | `src/pmx/ai/gateway.py`、`tests/test_ai_gateway.py` | 外部通用大模型 API 的唯一出入口：数据出站分级（受控/患者数据禁出站）、调用留痕（模型标识+提示词哈希+响应哈希+用量）、输出一律标 AI 初稿；10 个用例。OCR 走 PaddleOCR（Apache-2.0，本地推理、数据不出站），识别结果须四眼复核后才进标准层 |
+| 前端设计说明 | `docs/前端设计说明.md` | 写界面前的**设计判断与取值表**：技能适配声明（仪表盘不在 design-taste-frontend 适用范围内，改用 IBM Carbon 企业系统）、三个旋钮取值（2/2/8）、Carbon token 取值表、首批一屏的信息架构、禁单与验收方式（Playwright 截图两轮） |
+| 开发说明 | `docs/开发说明.md` | 五分钟跑起来、已实现清单（对任务编号）、本地与生产的差异、卡在环境上的任务、按 V2.1 §7.7/S1 排的下一批 |
 
 ## 目录结构
 
@@ -40,7 +49,10 @@ pmx-workbench/
 ├── stage2/                     # 第二阶段：网页排版稿与设计取值表
 │   └── intermediate/           #   中间产物
 ├── stage3/                     # 第三阶段：Word 交付稿
+├── notes/                      # 开发计划与项目笔记
+│   └── 定量药理学工作台-开发计划.md   # 执行视图（由 scripts/gen_devplan.py 生成）
 ├── scripts/gen_html_v2.py      # 由 Markdown 生成 V2.0 网页稿（CSS 复用模板，零漂移）
+├── scripts/gen_devplan.py      # 由 Excel 生成《开发计划》（唯一事实源仍是 Excel）
 ├── .定量药理学工作台实施工作计划_P1-P4拆分_融入AI能力.ref/
 │                               # Excel 工作计划的构建与校验脚本：
 │                               #   build.py / wbs_data_p1-p3.py（数据源）

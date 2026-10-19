@@ -11,8 +11,25 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+*.egg-info/
+
+# 本地 DEV 数据（SQLite 适配，不进仓库）
+.data/
+working/
 
 # 临时与中间文件
 *.tmp
 *.log
 ~$*
+
+# 前端依赖与构建产物
+# node_modules 315MB；dist 每次构建都会变，产物走 Release，不进历史
+node_modules/
+apps/console/dist/
+
+# 打包产物：dist-exe 521MB + build-exe 158MB，一次 git add 就会把 700MB 带进历史
+dist-exe/
+build-exe/
+
+# 本机 AI 工作区缓存
+.workbuddy-ai/

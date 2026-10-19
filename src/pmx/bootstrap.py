@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+"""初始化基线：把 P1 开工所必需的最小治理数据装进去。
+
+装什么（依据技术方案 5.1/5.2/5.4）：
+  * 两个账号：系统管理员（发起）+ 合规负责人（复核矩阵，保证四眼成立，编制≠复核）；
+  * 权限矩阵 v1：只登记 P1 首批能力，其余能力**故意不登记**——白名单原则下会返回
+    GOV.MATRIX_NOT_COVERED，这是预期行为，不是缺配置；
+  * 矩阵走「起草 → 复核 → 生效」，起草人与复核人不同人。
+
+用法：
+    python -m pmx.bootstrap            # 用 PMX_DB_URL 指定的库（默认 DEV SQLite）
+"""
+
+from __future__ import annotations
+
+from .db import create_all, get_engine, session_scope
+from .gov.models import User
+from .gov.service import GovernanceService
+
+ADMIN = "admin"
+COMPLIANCE = "compliance.officer"
+
+# P1 首批能力：能建账号、能授权、能查审计、能建项目
+BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
+    ("gov.user.create", "系统管理员"),
+    ("gov.role.grant", "系统管理员"),
+    ("gov.audit.read", "系统管理员"),
+    ("gov.audit.read", "审计员"),
+    # 质量门与签署的读取权：审阅/批准/负责/审计需要看，只读访客按最小必要也给
+    ("gov.gate.read", "系统管理员"),
+    ("gov.gate.read", "项目负责人"),
+    ("gov.gate.read", "审阅人"),
+    ("gov.gate.read", "批准人"),
+    ("gov.gate.read", "审计员"),
+    ("gov.gate.read", "只读访客"),
+    ("gov.gate.read", "建模科学家"),
+    ("gov.gate.read", "数据管理员"),
+    ("prj.project.create", "系统管理员"),
+    ("prj.project.create", "项目负责人"),
+    # 数据链（S1）：导入 → 质检 → 登记 → 锁库
+    ("ext.import", "系统管理员"),
+    ("ext.import", "数据管理员"),
+    ("ext.qc.run", "系统管理员"),
+    ("ext.qc.run", "数据管理员"),
+    ("dat.dataset.register", "系统管理员"),
+    ("dat.dataset.register", "数据管理员"),
+    ("dat.dataset.read", "系统管理员"),
+    ("dat.dataset.read", "数据管理员"),
+    ("dat.dataset.read", "建模科学家"),
+    ("dat.dataset.lock", "系统管理员"),
+    ("dat.dataset.lock", "数据管理员"),
+    ("ext.scan.submit", "系统管理员"),
+    ("ext.scan.submit", "数据管理员"),
+    ("ext.scan.review", "系统管理员"),
+    ("ext.scan.review", "数据管理员"),
+    ("ext.ner.extract", "系统管理员"),
+    ("ext.ner.extract", "建模科学家"),
+    ("mod.model.write", "系统管理员"),
+    ("mod.model.write", "建模科学家"),
+    ("mod.model.review", "系统管理员"),
+    ("mod.model.review", "审阅人"),
+    ("mod.param.write", "系统管理员"),
+    ("mod.param.write", "建模科学家"),
+    ("mod.param.read", "系统管理员"),
+    ("mod.param.read", "建模科学家"),
+    ("run.task.schedule", "系统管理员"),
+    ("run.task.schedule", "项目负责人"),
+    ("dat.dataset.admin", "系统管理员"),
+    ("dat.dataset.admin", "系统管理员"),
+    ("dat.dataset.export", "系统管理员"),
+    ("dat.dataset.export", "数据管理员"),
+    ("dat.lineage.read", "系统管理员"),
+    ("dat.lineage.read", "建模科学家"),
+    ("dat.lineage.read", "审计员"),
+    # 运行与分析（S1）：引擎注册与验证、任务提交、探索与 NCA
+    # 注意：core/QA 是智能体（开发分工），不是系统角色——角色只能是 V2.1 5.1.1 的八类
+    ("run.engine.register", "系统管理员"),
+    ("run.engine.verify", "系统管理员"),
+    ("run.engine.verify", "批准人"),
+    ("run.task.submit", "系统管理员"),
+    ("run.task.submit", "建模科学家"),
+    ("run.task.read", "系统管理员"),
+    ("run.task.read", "建模科学家"),
+    ("ana.explore", "系统管理员"),
+    ("ana.explore", "建模科学家"),
+    ("ana.nca.run", "系统管理员"),
+    ("ana.nca.run", "建模科学家"),
+    ("ana.review.release", "系统管理员"),
+    ("ana.review.release", "审阅人"),
+    # 报告链（S1 收口）：成文 → 审批 → 归档
+    ("rep.report.generate", "系统管理员"),
+    ("rep.report.generate", "建模科学家"),
+    ("rep.report.read", "系统管理员"),
+    ("rep.report.read", "审阅人"),
+    ("rep.report.approve", "系统管理员"),
+    # 批准权必须伴随阅读权：看不到内容就批准，等于盲签
+    ("rep.report.read", "批准人"),
+    ("rep.report.approve", "批准人"),
+    ("rep.report.archive", "系统管理员"),
+    ("rep.report.archive", "数据管理员"),
+)
+
+
+def seed(session) -> dict[str, object]:
+    gov = GovernanceService(session)
+    created: dict[str, object] = {}
+    for user_id, dept in ((ADMIN, "平台研发"), (COMPLIANCE, "质量与合规")):
+        if session.get(User, user_id) is None:
+            gov.create_user(user_id=user_id, display_name=user_id, department=dept,
+                            qualified=True, actor="bootstrap")
+            created[user_id] = "created"
+    gov.grant_role(user_id=ADMIN, role="系统管理员", actor="bootstrap")
+    gov.grant_role(user_id=COMPLIANCE, role="审阅人", actor="bootstrap")
+
+    if gov.active_matrix() is None:
+        # 去重：同 (角色, 能力) 只登记一次，避免重复条目撞唯一约束
+        entries = sorted({(role, cap, "allow") for cap, role in BASELINE_CAPABILITIES})
+        version = gov.draft_matrix(author=ADMIN, entries=entries)
+        gov.review_matrix(version=version.version, reviewer=COMPLIANCE)
+        gov.publish_matrix(version=version.version, actor=COMPLIANCE)
+        created["matrix_version"] = version.version
+    return created
+
+
+def main() -> None:  # pragma: no cover - 脚本入口
+    engine = get_engine()
+    create_all(engine)
+    with session_scope(engine) as session:
+        result = seed(session)
+    print(f"基线装载完成：{result}")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

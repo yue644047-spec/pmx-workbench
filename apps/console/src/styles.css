@@ -1,0 +1,1115 @@
+/* 取值表见 docs/前端设计说明.md 第 4 节：颜色/字号/间距/圆角全部取 Carbon token，
+   只固定本项目用哪几档。这里只写 Carbon 不覆盖的布局，不新增调色板。
+   密度目标 VISUAL_DENSITY 8：间距基数 8px、区块内边距 1rem、链接条单行。 */
+
+.pmx-root {
+  min-height: 100dvh;
+  background: var(--cds-background, #ffffff);
+  color: var(--cds-text-primary, #161616);
+}
+
+/* 顶栏：单行、56px（技能对导航的硬要求：≤80px、桌面不可换行） */
+.pmx-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 56px;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-header__title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.pmx-header__product {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pmx-header__screen {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-header__meta {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-section {
+  padding: 1rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-section h2 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+
+.pmx-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.pmx-section__head h2 {
+  margin-bottom: 0;
+}
+
+.pmx-section__head .cds--select {
+  width: 22rem;
+}
+
+/* ---------------- 横向链路条 ---------------- */
+
+.pmx-chain {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 0;
+  list-style: none;
+  margin: 1rem 0 0;
+  padding: 0;
+  border-top: 2px solid var(--cds-border-strong, #8d8d8d);
+}
+
+.pmx-chain__node {
+  position: relative;
+  padding: 0.75rem 0.75rem 0.5rem 0.75rem;
+  border-right: 1px solid var(--cds-border-subtle, #e0e0e0);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-height: 6.5rem;
+}
+
+.pmx-chain__node::before {
+  content: "";
+  position: absolute;
+  top: -6px;
+  left: 0.75rem;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--cds-background, #ffffff);
+  border: 2px solid var(--cds-border-strong, #8d8d8d);
+}
+
+.pmx-chain__node.is-reached::before {
+  background: var(--cds-support-success, #24a148);
+  border-color: var(--cds-support-success, #24a148);
+}
+
+.pmx-chain__node:last-child {
+  border-right: none;
+}
+
+.pmx-chain__gate {
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-chain__name {
+  font-size: 14px;
+  line-height: 1.3;
+}
+
+.pmx-chain__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.pmx-chain__evidence {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+  margin-top: auto;
+}
+
+/* 上游未通：灰化 + 虚化，视觉上表达「这一段现在动不了」 */
+.pmx-chain__node.is-blocked {
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-chain__node.is-blocked .pmx-chain__name,
+.pmx-chain__node.is-blocked .pmx-chain__gate,
+.pmx-chain__node.is-blocked .pmx-chain__evidence {
+  opacity: 0.6;
+}
+
+/* ---------------- 下方三栏（数据集 / 队列 / AI 积压） ---------------- */
+
+.pmx-columns {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr 1fr;
+  gap: 0;
+}
+
+.pmx-columns .pmx-section {
+  border-right: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-columns .pmx-section:last-child {
+  border-right: none;
+}
+
+.pmx-mono {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.pmx-muted {
+  color: var(--cds-text-secondary, #525252);
+  font-size: 12px;
+}
+
+.pmx-empty {
+  color: var(--cds-text-secondary, #525252);
+  font-size: 12px;
+  margin: 0;
+  line-height: 1.5;
+}
+
+.pmx-stats {
+  display: flex;
+  gap: 1.5rem;
+  margin: 0 0 0.5rem;
+}
+
+.pmx-stats dt {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-stats dd {
+  margin: 0.125rem 0 0;
+  font-size: 16px;
+}
+
+.pmx-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pmx-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  font-size: 12px;
+}
+
+.pmx-list li + li {
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-loading {
+  display: flex;
+  justify-content: center;
+  padding: 2rem 0;
+}
+
+.pmx-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+}
+
+@media (max-width: 1100px) {
+  .pmx-chain {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .pmx-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .pmx-columns .pmx-section {
+    border-right: none;
+  }
+}
+
+/* ---------------- 页签 ---------------- */
+
+.pmx-tabs {
+  display: flex;
+  gap: 0;
+  height: 100%;
+}
+
+.pmx-tab {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 0 1rem;
+  font: inherit;
+  font-size: 14px;
+  color: var(--cds-text-secondary, #525252);
+  cursor: pointer;
+}
+
+.pmx-tab.is-active {
+  color: var(--cds-text-primary, #161616);
+  border-bottom-color: var(--cds-border-interactive, #0f62fe);
+  font-weight: 600;
+}
+
+.pmx-tab:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+/* ---------------- 第二屏 ---------------- */
+
+.pmx-inline {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.pmx-columns--dataset {
+  grid-template-columns: 1.4fr 1fr;
+}
+
+.pmx-lineage {
+  margin-bottom: 1rem;
+}
+
+.pmx-lineage__head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.pmx-lineage__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pmx-lineage__list li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  font-size: 12px;
+}
+
+.pmx-lineage__list li + li {
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+
+/* ---------------- 第三屏：群体拟合表单 ---------------- */
+
+.pmx-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: end;
+  margin-bottom: 0.75rem;
+}
+
+@media (max-width: 1100px) {
+  .pmx-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+
+/* ---------------- 第四屏：四眼与签署 ---------------- */
+
+.pmx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.pmx-table th {
+  text-align: left;
+  font-weight: 600;
+  padding: 0.5rem;
+  border-bottom: 2px solid var(--cds-border-strong, #8d8d8d);
+  white-space: nowrap;
+}
+
+.pmx-table td {
+  padding: 0.375rem 0.5rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+  vertical-align: top;
+}
+
+.pmx-row:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+  cursor: pointer;
+}
+
+.pmx-table--inner {
+  margin: 0.5rem 0;
+}
+
+.pmx-detail {
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-warn {
+  color: var(--cds-support-warning, #f1c21b);
+  font-size: 12px;
+}
+
+
+/* ---------------- 第五屏：引擎目录与任务 ---------------- */
+
+.pmx-row.is-selected {
+  background: var(--cds-layer-selected, #e0e0e0);
+}
+
+.pmx-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-top: 0.75rem;
+}
+
+.pmx-result {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-result h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+
+.pmx-pre {
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+  background: var(--cds-layer, #f4f4f4);
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  overflow: auto;
+  max-height: 16rem;
+}
+
+
+.pmx-status-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 14px;
+}
+
+
+/* ---------------- 写操作：锁库双签 ---------------- */
+
+.pmx-lock h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+.pmx-lock__form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto auto;
+  gap: 0.75rem;
+  align-items: end;
+  margin: 0.75rem 0;
+}
+
+@media (max-width: 1100px) {
+  .pmx-lock__form {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+/* ---------------- 导入与质检 ---------------- */
+
+.pmx-import h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+.pmx-steps {
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+}
+
+.pmx-steps li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  font-size: 12px;
+}
+
+
+/* ---------------- 论文复现：抽取结果 ---------------- */
+
+.pmx-kv {
+  display: grid;
+  grid-template-columns: 6rem 1fr;
+  gap: 0.25rem 0.75rem;
+  margin: 0;
+  font-size: 12px;
+}
+
+.pmx-kv dt {
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-kv dd {
+  margin: 0;
+}
+
+.pmx-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+
+/* 数据集地址：单行省略，悬停看全。整列换行会把表格撑成三行高，表头也被挤掉。 */
+.pmx-addr {
+  display: inline-block;
+  max-width: 20rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+
+/* S1 的数据集表处在窄网格列里：给横向滚动 + 单元格不换行，否则名称与状态被挤成多行 */
+.pmx-table-wrap {
+  overflow-x: auto;
+}
+
+.pmx-table-wrap td,
+.pmx-table-wrap th {
+  white-space: nowrap;
+}
+
+
+/* 开始指引与选文件 */
+.pmx-guide__steps {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+  padding: 0;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.pmx-file-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+}
+
+
+/* ---------------- 个人工作台外壳：左栏 + 主区 ---------------- */
+
+.pmx-shell {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  min-height: 100dvh;
+  background: var(--cds-background, #ffffff);
+}
+
+.pmx-rail {
+  border-right: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-layer, #f4f4f4);
+  padding: 0.75rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-height: 100dvh;
+}
+
+.pmx-rail__brand {
+  font-size: 14px;
+  font-weight: 600;
+  padding: 0 0.75rem 0.75rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+  margin-bottom: 0.5rem;
+}
+
+.pmx-rail__section {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+  padding: 0.5rem 0.75rem 0.25rem;
+}
+
+.pmx-rail__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pmx-rail__item {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  background: none;
+  border: none;
+  border-left: 2px solid transparent;
+  padding: 0.375rem 0.75rem;
+  font: inherit;
+  font-size: 14px;
+  color: var(--cds-text-primary, #161616);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pmx-rail__item:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+.pmx-rail__item.is-active {
+  border-left-color: var(--cds-border-interactive, #0f62fe);
+  background: var(--cds-layer-selected, #e0e0e0);
+  font-weight: 600;
+}
+
+.pmx-rail__meta {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-rail__empty {
+  padding: 0.25rem 0.75rem;
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-rail__footer {
+  margin-top: auto;
+  padding: 0.75rem;
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.pmx-rail__user {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.pmx-rail__inbox {
+  font-size: 12px;
+  color: var(--cds-support-warning, #f1c21b);
+}
+
+.pmx-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pmx-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 48px;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-topbar__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .pmx-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .pmx-rail {
+    display: none;
+  }
+}
+
+
+.pmx-rail__section--row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pmx-rail__add {
+  background: none;
+  border: 1px solid var(--cds-border-subtle, #c6c6c6);
+  border-radius: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  line-height: 1;
+  font-size: 14px;
+  cursor: pointer;
+  color: var(--cds-text-primary, #161616);
+}
+
+.pmx-rail__add:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+.pmx-rail__item--todo .pmx-rail__name {
+  font-size: 12px;
+  color: var(--cds-text-primary, #161616);
+  white-space: normal;
+  text-align: left;
+}
+
+
+.pmx-decision {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  background: var(--cds-layer, #f4f4f4);
+  border-left: 3px solid var(--cds-support-warning, #f1c21b);
+}
+
+.pmx-decision p {
+  margin: 0.25rem 0 0.5rem;
+  font-size: 14px;
+}
+
+.pmx-decision button {
+  margin-right: 0.5rem;
+}
+
+
+/* ---------------- 登录页 ---------------- */
+
+.pmx-login {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-login__card {
+  width: min(46rem, 92vw);
+  background: var(--cds-background, #ffffff);
+  border: 1px solid var(--cds-border-subtle, #e0e0e0);
+  padding: 1.5rem;
+}
+
+.pmx-login__card h1 {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+
+.pmx-login__list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+
+.pmx-login__item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-background, #ffffff);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pmx-login__item.is-active {
+  border-color: var(--cds-border-interactive, #0f62fe);
+  background: var(--cds-layer-selected, #e0e0e0);
+}
+
+.pmx-login__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.pmx-rail__logout {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--cds-link-primary, #0f62fe);
+  cursor: pointer;
+}
+
+
+/* ---------------- 工作区外壳（项目树 + 内容 + 底部对话） ---------------- */
+
+.pmx-ws {
+  display: grid;
+  grid-template-columns: 16rem minmax(0, 1fr);
+  height: 100dvh;
+  background: var(--cds-background, #ffffff);
+}
+
+.pmx-ws__tree {
+  border-right: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-layer, #f4f4f4);
+  overflow-y: auto;
+  padding: 0.75rem 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.pmx-ws__brand {
+  font-size: 14px;
+  font-weight: 600;
+  padding: 0 0.75rem 0.75rem;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-ws__group {
+  display: flex;
+  flex-direction: column;
+}
+
+.pmx-ws__groupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+  padding: 0.25rem 0.75rem;
+}
+
+.pmx-ws__add,
+.pmx-ws__logout {
+  background: none;
+  border: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--cds-link-primary, #0f62fe);
+  cursor: pointer;
+  padding: 0;
+}
+
+.pmx-ws__node {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  background: none;
+  border: none;
+  border-left: 2px solid transparent;
+  padding: 0.3rem 0.75rem;
+  font: inherit;
+  font-size: 14px;
+  color: var(--cds-text-primary, #161616);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pmx-ws__node:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+.pmx-ws__node.is-active {
+  border-left-color: var(--cds-border-interactive, #0f62fe);
+  background: var(--cds-layer-selected, #e0e0e0);
+  font-weight: 600;
+}
+
+.pmx-ws__state {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-ws__todo {
+  background: none;
+  border: none;
+  border-left: 2px solid var(--cds-support-warning, #f1c21b);
+  padding: 0.3rem 0.75rem;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  color: var(--cds-text-primary, #161616);
+  cursor: pointer;
+}
+
+.pmx-ws__todo:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+.pmx-ws__count {
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.pmx-ws__empty {
+  padding: 0.25rem 0.75rem;
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-ws__foot {
+  margin-top: auto;
+  padding: 0.75rem;
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.pmx-ws__main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.pmx-ws__content {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.pmx-ws__composer {
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+  background: var(--cds-layer, #f4f4f4);
+  padding: 0.75rem 1rem;
+}
+
+.pmx-ws__reply {
+  font-size: 13px;
+  color: var(--cds-text-primary, #161616);
+  margin-bottom: 0.5rem;
+}
+
+.pmx-ws__inputRow {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.pmx-ws__input {
+  flex: 1;
+  font: inherit;
+  font-size: 14px;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--cds-border-strong, #8d8d8d);
+  background: var(--cds-field, #ffffff);
+  color: var(--cds-text-primary, #161616);
+}
+
+.pmx-ws__send {
+  font: inherit;
+  font-size: 14px;
+  padding: 0.5rem 1rem;
+  border: none;
+  background: var(--cds-button-primary, #0f62fe);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.pmx-ws__quick {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.pmx-ws__chip {
+  font: inherit;
+  font-size: 12px;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--cds-border-subtle, #c6c6c6);
+  background: var(--cds-background, #ffffff);
+  cursor: pointer;
+}
+
+.pmx-ws__chip:hover {
+  background: var(--cds-layer-hover, #e8e8e8);
+}
+
+@media (max-width: 900px) {
+  .pmx-ws {
+    grid-template-columns: 1fr;
+  }
+
+  .pmx-ws__tree {
+    display: none;
+  }
+}
+
+
+.pmx-scatter {
+  display: block;
+  margin: 0.75rem 0;
+  background: var(--cds-field, #ffffff);
+  border: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+
+.pmx-next__list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+.pmx-next__list li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--cds-border-subtle, #e0e0e0);
+  font-size: 14px;
+}
+
+.pmx-next__action {
+  font: inherit;
+  font-weight: 600;
+  color: var(--cds-link-primary, #0f62fe);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+/* ============ 你的团队（角色卡） ============
+   颜色只取 Carbon 色板：yellow 30 #f1c21b（等你）、green 50 #24a148（已完成）、
+   blue 60 #0f62fe（空闲）、gray 50 #8d8d8d（被挡住）、yellow 10 #fcf4d6（等待底色）。
+   不加新色、不加阴影；状态靠左边框和圆点表达，不靠大色块。 */
+.pmx-team__grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pmx-team__card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--cds-border-subtle, #e0e0e0);
+  border-left: 3px solid var(--cds-border-strong-01, #8d8d8d);
+  background: var(--cds-layer, #f4f4f4);
+}
+
+.pmx-team__card.is-waiting {
+  border-left-color: #f1c21b;
+  background: #fcf4d6;
+}
+
+.pmx-team__card.is-done { border-left-color: #24a148; }
+.pmx-team__card.is-idle { border-left-color: #0f62fe; }
+
+.pmx-team__top {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.pmx-team__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #8d8d8d;
+}
+
+.is-waiting .pmx-team__dot { background: #f1c21b; }
+.is-done .pmx-team__dot { background: #24a148; }
+.is-idle .pmx-team__dot { background: #0f62fe; }
+
+.pmx-team__name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pmx-team__state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-team__duty {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--cds-text-secondary, #525252);
+}
+
+.pmx-team__line {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--cds-text-primary, #161616);
+}
+
+.pmx-team__action {
+  margin-top: auto;
+  align-self: flex-start;
+  padding: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--cds-link-primary, #0f62fe);
+  cursor: pointer;
+}
+
+.pmx-team__action:hover { text-decoration: underline; }
+
+.pmx-team__hint {
+  margin: 0.5rem 0 0;
+  font-size: 11px;
+  color: var(--cds-text-secondary, #525252);
+}
+
+@media (max-width: 1100px) {
+  .pmx-team__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* 第二轮：卡片等高、hover 有反馈、提示语收紧 */
+.pmx-team__card {
+  min-height: 132px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.pmx-team__card:hover {
+  border-color: var(--cds-border-strong-01, #8d8d8d);
+}
+
+.pmx-team__card.is-waiting:hover {
+  background: #fcf0b8;
+}
+
+.pmx-team__action:focus-visible {
+  outline: 2px solid var(--cds-focus, #0f62fe);
+  outline-offset: 2px;
+}
