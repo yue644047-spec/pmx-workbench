@@ -17,12 +17,14 @@ from typing import Any
 from fastapi import (Depends, FastAPI, Header, Query, Request)
 from fastapi.responses import JSONResponse
 from ..audit import (AuditTrail, flush_pending, read_events, verify_chain)
+from ..config import get_settings
 from ..db import (create_all, get_engine, session_scope)
 from ..ana.review import ReviewService
 from ..ai.client import gateway_from_env
 from ..ai.gateway import AiGateway
 from ..ana.service import AnalysisService
 from ..dat.service import DatasetService
+from . import copy as console_copy
 from ..errors import (AuthDenied, BusinessRule, EndpointNotRegistered, PlatformError, RateLimited, Unauthenticated)
 from ..errors import AuthDenied as Unauthorized
 from ..dat.export import ExportService
@@ -67,9 +69,13 @@ class RateLimiter:
 
 
 def _trace_id(request: Request) -> str:
-    trust_gateway = os.getenv('PMX_TRUST_GATEWAY_ONLY', '1') == '1'
-    header = request.headers.get('X-Trace-Id')
-    if header and (trust_gateway or True):
+    """trace_id 来源：只有「信任网关」时才采信外部头，否则自己生成。
+
+    早先写成 `(trust_gateway or True)`，开关永远为真，谁都能往日志里塞假 trace（P0-2）。
+    """
+    settings = get_settings()
+    header = request.headers.get(settings.trace_header)
+    if header and settings.trust_gateway_only:
         return header
     return uuid.uuid4().hex
 
@@ -121,9 +127,13 @@ def create_app() -> FastAPI:
                 raise Unauthenticated(str(exc)) from exc
             user_id = token.user_id
             request.state.auth_source = token.source
-        elif x_user_id:
+        elif x_user_id and get_settings().allow_dev_identity:
+            # DEV 身份注入：仅开发/测试使用，trace 里标明来源便于审计区分
             user_id = x_user_id
             request.state.auth_source = 'header-dev'
+        elif x_user_id:
+            # VAL/PROD 一律不认自报身份：这个头能伪造成任何账号（P0-2）
+            raise Unauthenticated('当前环境不接受 X-User-Id，请使用 Bearer 令牌')
         else:
             raise Unauthenticated('缺少认证凭据')
         user = session.get(User, user_id)
@@ -861,10 +871,14 @@ def create_app() -> FastAPI:
         items = []
         unlocked = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id, DatasetVersion.locked.is_(False))).scalars() if can_read_data else []
         for row in unlocked:
-            items.append({'kind': 'dataset_lock', 'target': 'datasets', 'title': f'{row.ref} 还没定稿（锁库后才能用于分析）', 'hint': '定稿 = 锁库：确认这份数据不再改动，之后才能拿它算结果', 'ref': row.ref})
+            items.append({'kind': 'dataset_lock', 'target': 'datasets',
+                          'title': console_copy.INBOX_LOCK_TITLE.format(ref=row.ref),
+                          'hint': console_copy.INBOX_LOCK_HINT, 'ref': row.ref})
         pending_reports = session.execute(sa_select(Report).where(Report.project_id == project_id, Report.state == '待审批')).scalars() if can_read_report else []
         for report in pending_reports:
-            items.append({'kind': 'report_approve', 'target': 'report', 'title': f'报告 {report.ref} 待审批', 'hint': '需要复核人与批准人签字', 'ref': report.ref})
+            items.append({'kind': 'report_approve', 'target': 'report',
+                          'title': console_copy.INBOX_REPORT_TITLE.format(ref=report.ref),
+                          'hint': console_copy.INBOX_REPORT_HINT, 'ref': report.ref})
         object_ids = {project_id}
         object_ids.update((row.ref for row in session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars()))
         object_ids.update((row.ref for row in session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars()))
@@ -1158,20 +1172,28 @@ def create_app() -> FastAPI:
         datasets = list(session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
         runs = list(session.execute(sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
         reports = list(session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars())
+        # 每条带 code：测试断言语义标识，不断言中文（文案改在 pmx.api.copy 里）
         steps = []
         if not datasets:
-            steps.append({'action': '先导入一份数据或论文', 'target': 'intake', 'why': '没有数据，什么都算不了'})
+            steps.append({'code': 'intake.import', 'action': console_copy.NEXT_IMPORT,
+                          'target': 'intake', 'why': '没有数据，什么都算不了'})
         unlocked = [row for row in datasets if not row.locked]
         if datasets and unlocked:
-            steps.append({'action': f'确认 {len(unlocked)} 份数据不再改动（定稿）', 'target': 'datasets', 'why': '没定稿的数据不能拿来算结果'})
+            steps.append({'code': 'dataset.lock',
+                          'action': console_copy.NEXT_LOCK.format(count=len(unlocked)),
+                          'target': 'datasets', 'why': '没定稿的数据不能拿来算结果'})
         if datasets and not runs:
-            steps.append({'action': '算第一次结果', 'target': 'intake', 'why': '还没算过，看不到图，也不知道结果对不对'})
+            steps.append({'code': 'run.first', 'action': console_copy.NEXT_FIRST_RUN,
+                          'target': 'intake', 'why': '还没算过，看不到图，也不知道结果对不对'})
         pending = [report for report in reports if report.state == '待审批']
         if pending:
-            steps.append({'action': f'审批 {len(pending)} 份待批报告', 'target': 'report', 'why': '报告没批准就不能归档'})
+            steps.append({'code': 'report.approve',
+                          'action': console_copy.NEXT_APPROVE.format(count=len(pending)),
+                          'target': 'report', 'why': '报告没批准就不能归档'})
         if not reports:
             if runs:
-                steps.append({'action': '生成第一份报告', 'target': 'report', 'why': '分析结果需要成文才能交付'})
+                steps.append({'code': 'report.generate', 'action': console_copy.NEXT_FIRST_REPORT,
+                              'target': 'report', 'why': '分析结果需要成文才能交付'})
         return {'data': steps, 'meta': {'count': len(steps), 'state': {'datasets': len(datasets), 'locked': len(datasets) - len(unlocked), 'runs': len(runs), 'reports': len(reports)}}}
 
     @app.get(f'/api/{API_VERSION}/console/team')
@@ -1236,6 +1258,19 @@ def create_app() -> FastAPI:
     from fastapi.responses import FileResponse, HTMLResponse
     from fastapi.staticfiles import StaticFiles
     import sys as _sys
+
+    @app.get('/healthz', include_in_schema=False)
+    def healthz():
+        '''存活探针：进程在、路由在就算活；不查库，避免数据库抖动把容器杀掉。'''
+        return {'status': 'ok'}
+
+    @app.get('/readyz', include_in_schema=False)
+    def readyz(session=Depends(session_dep)):
+        '''就绪探针：真的能连库才算就绪，CI 与负载均衡都等这个。'''
+        from sqlalchemy import text as sa_text
+        session.execute(sa_text('SELECT 1'))
+        return {'status': 'ready'}
+
     _repo_dist = _Path(__file__).resolve().parents[3] / 'apps' / 'console' / 'dist'
     _in_package = _Path(__file__).resolve().parents[1] / '_console'
     _bundle = getattr(_sys, '_MEIPASS', None)

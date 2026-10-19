@@ -3,6 +3,9 @@
 
 判据：只给能立刻做的动作、按必要顺序、做完就消失；
 空项目要给出「先导入数据」这一步，而不是一句欢迎语。
+
+断言的是 code / target 这类语义标识，不是整句中文：
+文案改在 pmx/api/copy.py 里，界面措辞变了不该让这里变红（P0-1）。
 """
 
 from __future__ import annotations
@@ -25,11 +28,16 @@ def steps(client, pid: str) -> list[dict]:
                       params={"project_id": pid}).json()["data"]
 
 
+def codes(client, pid: str) -> list[str]:
+    return [item["code"] for item in steps(client, pid)]
+
+
 def test_空项目第一步是导入数据(client):
     pid = make_project(client, "P-NEXT-EMPTY")
     data = steps(client, pid)
-    assert data[0]["action"].startswith("导入")
+    assert data[0]["code"] == "intake.import"
     assert data[0]["target"] == "intake"
+    assert data[0]["action"].strip()          # 文案非空，但不规定具体措辞
 
 
 def test_有未锁数据时提示锁库(client):
@@ -41,8 +49,7 @@ def test_有未锁数据时提示锁库(client):
         session.add(DatasetVersion(dataset_code="DS-N", version=1, project_id=pid,
                                    layer="L0", domain="RAW", source_object_key="l0/n.csv",
                                    source_sha256="0" * 64, locked=False, created_by="u-dm"))
-    actions = [item["action"] for item in steps(client, pid)]
-    assert any("锁定" in action for action in actions)
+    assert "dataset.lock" in codes(client, pid)
 
 
 def test_锁库后锁库提示消失(client):
@@ -54,9 +61,9 @@ def test_锁库后锁库提示消失(client):
         session.add(DatasetVersion(dataset_code="DS-L", version=1, project_id=pid,
                                    layer="L0", domain="RAW", source_object_key="l0/l.csv",
                                    source_sha256="1" * 64, locked=True, created_by="u-dm"))
-    actions = [item["action"] for item in steps(client, pid)]
-    assert not any("锁定" in action for action in actions)
-    assert any("第一次分析" in action for action in actions)   # 还没跑过分析
+    found = codes(client, pid)
+    assert "dataset.lock" not in found
+    assert "run.first" in found               # 还没跑过分析
 
 
 def test_有运行无报告时提示生成报告(client):
@@ -73,8 +80,7 @@ def test_有运行无报告时提示生成报告(client):
                             engine_version="1.0.0", dataset_code="DS-R", dataset_version=1,
                             params={}, priority="生产", status="完成",
                             fingerprint="fp", submitted_by="u-dm"))
-    actions = [item["action"] for item in steps(client, pid)]
-    assert any("生成第一份报告" in action for action in actions)
+    assert "report.generate" in codes(client, pid)
 
 
 def test_需要认证(client):

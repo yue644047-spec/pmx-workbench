@@ -15,6 +15,20 @@ from pathlib import Path
 # 审计事件留存期限为部署期标定值（技术方案 9.1 占位符清单），此处不给默认承诺值
 AUDIT_RETENTION_DAYS: int | None = None
 
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+
+
+def allow_dev_identity() -> bool:
+    """是否接受 `X-User-Id` 注入身份。
+
+    显式开关 PMX_ALLOW_DEV_IDENTITY 优先；不设时按环境兜底：只有 DEV/TEST 开。
+    VAL/PROD 收到该头必须 401，否则谁都能伪造成任何账号（P0-2）。
+    """
+    raw = os.getenv("PMX_ALLOW_DEV_IDENTITY")
+    if raw is not None:
+        return raw.strip().lower() in _TRUE_WORDS
+    return os.getenv("PMX_ENV", "DEV").upper() in {"DEV", "TEST"}
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -25,6 +39,7 @@ class Settings:
     # 网关是唯一入口（API-01 验收②）：服务默认只信任网关注入的 trace_id
     trust_gateway_only: bool = field(
         default_factory=lambda: os.getenv("PMX_TRUST_GATEWAY_ONLY", "1") == "1")
+    allow_dev_identity: bool = field(default_factory=allow_dev_identity)
 
     @property
     def is_dev(self) -> bool:

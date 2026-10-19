@@ -25,6 +25,16 @@ sync_playwright = playwright.sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 CONSOLE = ROOT / "apps" / "console" / "dist" / "index.html"
 
+# CI 上不允许静默跳过：缺浏览器/缺构建就是门禁失败，而不是"这条先不算"
+REQUIRE = os.getenv("PMX_REQUIRE_E2E") == "1"
+
+
+def _unavailable(reason: str):
+    """缺条件时的处理：本机跳过，CI 直接失败。"""
+    if REQUIRE:
+        pytest.fail(f"端到端冒烟不能跳过：{reason}", pytrace=False)
+    pytest.skip(reason)
+
 
 def _free_port() -> int:
     with socket.socket() as probe:
@@ -51,7 +61,7 @@ def _wait_ready(url: str, timeout: float = 40.0) -> bool:
 def served_app():
     """起一个真实服务（单人模式），跑完关掉。"""
     if not CONSOLE.exists():
-        pytest.skip("前端未构建：先跑 npx vite build")
+        _unavailable("前端未构建：先跑 npx vite build")
     port = _free_port()
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -62,8 +72,8 @@ def served_app():
         cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"http://127.0.0.1:{port}"
     try:
-        if not _wait_ready(url + "/"):
-            pytest.skip("服务未能启动（可能是端口或数据库问题）")
+        if not _wait_ready(url + "/readyz"):
+            _unavailable("服务未能启动（可能是端口或数据库问题）")
         yield url
     finally:
         process.terminate()
@@ -81,7 +91,7 @@ def browser():
             yield instance
             instance.close()
     except Exception as exc:                       # noqa: BLE001 浏览器缺失就跳过
-        pytest.skip(f"Chromium 不可用：{exc}")
+        _unavailable(f"Chromium 不可用：{exc}")
 
 
 def _login(page, url: str) -> list[str]:
@@ -102,16 +112,17 @@ def test_登录后能看到工作台骨架(served_app, browser):
     errors = _login(page, served_app)
     body = page.inner_text("body")
     assert "定量药理学工作台" in body
-    for entry in ("数据", "分析", "结果"):
-        assert entry in body, f"左栏缺少分组：{entry}"
-    assert "说一句你要做什么" in page.content()      # 底部对话输入（placeholder）
+    # 用 data-testid 定位，不靠中文标签：改措辞不该让冒烟测试变红（P0-1）
+    assert page.locator('[data-testid="composer-input"]').count() == 1, "底部对话输入缺失"
+    for key in ("datasets", "runs", "report"):
+        assert page.locator(f'[data-testid="tree-{key}"]').count() == 1, f"左栏缺少 {key}"
     page.close()
 
 
 def test_运行列表页能打开(served_app, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)
-    page.get_by_role("button", name="运行列表").first.click()
+    page.locator('[data-testid="tree-runs"]').click()
     page.wait_for_timeout(2000)
     body = page.inner_text("body")
     assert "运行" in body
@@ -124,7 +135,7 @@ def test_运行列表页能打开(served_app, browser):
 def test_模型库页能打开(served_app, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)
-    page.get_by_role("button", name="模型库 / 控制流").first.click()
+    page.locator('[data-testid="tree-models"]').click()
     page.wait_for_timeout(2000)
     body = page.inner_text("body")
     assert "模型库" in body

@@ -108,6 +108,7 @@ export default function Workspace({
                 <button
                   key={item.key}
                   type="button"
+                  data-testid={`tree-${item.key}`}
                   className={"pmx-ws__node" + (item.key === active ? " is-active" : "")}
                   onClick={() => onNavigate(item.key)}
                 >
@@ -125,11 +126,12 @@ export default function Workspace({
           </div>
           {(inbox || []).slice(0, 6).map((item, index) => (
             <button key={`${item.kind}-${index}`} type="button" className="pmx-ws__todo"
+                    data-testid={`inbox-${item.kind}`}
                     onClick={() => onNavigate(item.target)} title={item.hint}>
               {item.title}
             </button>
           ))}
-          {(inbox || []).length === 0 && <div className="pmx-ws__empty">没有需要你处理的事</div>}
+          {(inbox || []).length === 0 && <div className="pmx-ws__empty" data-testid="inbox-empty">没有需要你处理的事</div>}
         </div>
 
         <div className="pmx-ws__foot">
@@ -146,6 +148,7 @@ export default function Workspace({
           <div className="pmx-ws__inputRow">
             <input
               className="pmx-ws__input"
+              data-testid="composer-input"
               placeholder="直接用一句话说你要做什么，例如：帮我把这份论文的数据算一下"
               value={message}
               onChange={(event) => setMessage(event.target.value)}

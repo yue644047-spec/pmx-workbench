@@ -44,7 +44,9 @@ def test_未锁库的数据集出现在待办里(client):
     items = response.json()["data"]
     assert [item["kind"] for item in items] == ["dataset_lock"]
     assert items[0]["target"] == "datasets"
-    assert "尚未锁库" in items[0]["title"]
+    # 文案必须说清是哪份数据；具体措辞不锁死（文案在 pmx/api/copy.py）
+    assert "DS-INBOX" in items[0]["title"]
+    assert items[0]["hint"].strip()
 
 
 def test_别的项目的待办不会串进来(client):

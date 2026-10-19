@@ -2,7 +2,8 @@ name: pmx-workbench 门禁
 
 # PLT-06：把本地门禁（infra/ci/check.ps1）搬到流水线上，失败即阻断合并。
 # 与本地脚本口径一致：测试 → 组件准入与许可证 → 应用装配冒烟。
-# 本文件**从未在真实 CI 上跑过**（本机无 CI 环境），首次接入需核对 runner 镜像与 Python 版本。
+# 2026-10-19 修（P0-3）：补 package-lock.json 使 npm ci 可用；就绪判断从 sleep 改 /readyz 轮询；
+# 加依赖缓存；构建后同步前端快照；CI 上 e2e 不允许静默跳过（PMX_REQUIRE_E2E=1）。
 
 on:
   push:
@@ -23,6 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
@@ -35,6 +37,10 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -c "from pmx.api.app import create_app; app=create_app(); print('routes:', len(app.routes))"
+      - name: 文档数字与代码一致（P0-8）
+        env:
+          PYTHONPATH: src
+        run: python scripts/stats.py --check
       - name: 数据库脚本生成物校验（PLT-01）
         run: python infra/db/gen_schema.py
       - name: 生成物是否与仓库内一致（防止手改生成物）
@@ -48,6 +54,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
@@ -64,15 +71,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/console/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: 安装前端依赖（npm，不用 pnpm：pnpm 会把未放行的构建脚本当硬错误）
         working-directory: apps/console
         run: npm ci --no-audit --no-fund
       - name: 构建（构建失败即阻断）
         working-directory: apps/console
         run: npx vite build
+      - name: 同步前端快照进 Python 包
+        # 后端优先服务包内 _console；不同步，冒烟测到的还是旧界面（清单 4.5）
+        run: python scripts/sync_console.py
       - name: 后端依赖与基线
         run: |
           python -m pip install --upgrade pip
@@ -83,7 +96,17 @@ jobs:
         run: |
           python -m pmx.bootstrap
           python -m uvicorn pmx.api.app:app --port 8000 &
-          sleep 8
+          python - <<'PY'
+          import sys, time, urllib.request
+          for _ in range(60):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8000/readyz", timeout=2) as r:
+                      if r.status == 200:
+                          sys.exit(0)
+              except Exception:
+                  time.sleep(1)
+          sys.exit("后端 60 秒内未就绪（/readyz 未返回 200）")
+          PY
           python - <<'PY'
           import json, urllib.request
           req = urllib.request.Request("http://127.0.0.1:8000/api/v1/prj/projects",
@@ -93,22 +116,32 @@ jobs:
               headers={"X-User-Id": "admin", "Content-Type": "application/json"})
           print(urllib.request.urlopen(req, timeout=20).status)
           PY
+      - name: 装 Chromium（端到端必须真开浏览器）
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
       - name: 起前端
         working-directory: apps/console
         run: |
           npx vite --port 5173 --host 127.0.0.1 &
-          sleep 10
+          python - <<'PY'
+          import socket, sys, time
+          for _ in range(60):
+              try:
+                  socket.create_connection(("127.0.0.1", 5173), timeout=2).close()
+                  sys.exit(0)
+              except OSError:
+                  time.sleep(1)
+          sys.exit("vite 60 秒内未监听 5173")
+          PY
       - name: 前端端到端冒烟（真起服务 + 真开浏览器）
         env:
           PYTHONPATH: src
           PMX_SOLO_MODE: "1"
+          PMX_REQUIRE_E2E: "1"        # CI 上缺浏览器要报错，不能静默跳过
         run: python -m pytest tests/test_e2e_console.py -q
-
-      - name: 装 Chromium 并截图（首屏必须能渲染）
-        run: |
-          python -m pip install playwright
-          python -m playwright install --with-deps chromium
-          python apps/console/screenshot.py docs/前端截图/ci.png
+      - name: 截图（首屏必须能渲染）
+        run: python apps/console/screenshot.py docs/前端截图/ci.png
       - name: 截图非空即视为渲染成功
         run: test -s docs/前端截图/ci.png
       - uses: actions/upload-artifact@v4
@@ -124,6 +157,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: 安装依赖（ziglang 自带 C++ 工具链，pybind11 提供头文件）
         run: |
           python -m pip install --upgrade pip
@@ -156,6 +190,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
       - name: 安装 OCR 可选组
         run: |
           python -m pip install --upgrade pip
