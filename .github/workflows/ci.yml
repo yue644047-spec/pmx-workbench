@@ -45,6 +45,12 @@ jobs:
         run: python infra/db/gen_schema.py
       - name: 生成物是否与仓库内一致（防止手改生成物）
         run: git diff --exit-code -- infra/db/out
+      - name: 迁移脚本可升级且无未生成差异
+        env:
+          PMX_DB_URL: sqlite+pysqlite:///./.data/ci-migrate.db
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
 
   gate-windows:
     name: 门禁（Windows / Python 3.13）

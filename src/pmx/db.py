@@ -31,6 +31,12 @@ class Base(DeclarativeBase):
 def make_engine(url: str | None = None) -> Engine:
     settings = get_settings()
     target = url or settings.db_url
+    if target.startswith("sqlite") and settings.env.upper() in {"VAL", "PROD"}:
+        # 生产/验证落到 SQLite 是静默降级：RLS、分区、并发写入全都没有，
+        # 等发现问题时数据已经在错误的库上了，所以启动即拒绝（清单 4.4）。
+        raise RuntimeError(
+            f"{settings.env} 环境不允许使用 SQLite（当前 {target}）。"
+            "请设置 PMX_DB_URL=postgresql+psycopg://... 指向 PostgreSQL 16。")
     if target.startswith("sqlite"):
         settings.ensure_dev_storage()
     engine = create_engine(
@@ -87,9 +93,14 @@ def session_scope(engine: Engine | None = None) -> Iterator[Session]:
         session.close()
 
 
-def create_all(engine: Engine | None = None) -> None:
-    """DEV 建表；生产用迁移工具（alembic 待接入，见 infra/db/README.md）。"""
-    from . import audit as _audit  # noqa: F401  确保模型注册
+def load_all_models() -> None:
+    """导入全部 ORM 模型，确保它们注册到 `Base.metadata`。
+
+    迁移工具（alembic）与 `create_all` 必须共用这一处：漏掉一个模块，
+    autogenerate 就会悄悄少建一张表，而且 DEV 的 create_all 同样会漏——
+    这种错误只有到生产升级时才会暴露。
+    """
+    from . import audit  # noqa: F401
     from .dat import models as _dat_models  # noqa: F401
     from .dat import lineage as _dat_lineage  # noqa: F401
     from .dat import export as _dat_export  # noqa: F401
@@ -113,6 +124,10 @@ def create_all(engine: Engine | None = None) -> None:
     from .rep import models as _rep_models  # noqa: F401
     from .prj import models as _prj_models  # noqa: F401
 
+
+def create_all(engine: Engine | None = None) -> None:
+    """DEV 建表；生产升级走 `alembic upgrade head`（见 migrations/README.md）。"""
+    load_all_models()
     Base.metadata.create_all(engine or get_engine())
 
 
