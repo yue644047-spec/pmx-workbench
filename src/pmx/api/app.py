@@ -97,6 +97,16 @@ def _trace_id(request: Request) -> str:
         return header
     return uuid.uuid4().hex
 
+def _audit_row(event) -> dict[str, Any]:
+    """审计事件对外的形状（界面与导出口径一致，避免两边字段各说各话）。"""
+    return {'seq': event.seq,
+            'occurred_at': event.occurred_at_iso or event.occurred_at.isoformat(),
+            'actor_id': event.actor_id, 'action': event.action,
+            'object_type': event.object_type, 'object_id': event.object_id,
+            'outcome': event.outcome, 'reason': event.reason,
+            'trace_id': event.trace_id, 'chain_hash': event.chain_hash}
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="PMX Workbench API", version="0.1.0",
                   description="定量药理学工作台 · 应用服务层（十域分组，接口定义即平台契约）")
@@ -218,13 +228,72 @@ def create_app() -> FastAPI:
         return {'data': GovernanceService(session).refresh_token(user_id=p.user_id)}
 
     @app.get(f'/api/{API_VERSION}/gov/audit')
-    def audit_log(object_type: str | None=Query(default=None), object_id: str | None=Query(default=None), limit: int=Query(default=100, le=500), session=Depends(session_dep), p: Principal=Depends(principal)):
+    def audit_log(object_type: str | None=Query(default=None), object_id: str | None=Query(default=None),
+                  actor_id: str | None=Query(default=None), action: str | None=Query(default=None),
+                  since: str | None=Query(default=None), until: str | None=Query(default=None),
+                  limit: int=Query(default=100, le=500), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''审计检索：按对象 / 操作人 / 动作 / 时间筛，并返回哈希链校验结果。
+
+        合规第一问是「谁在什么时候改了哪个对象」，所以回答它的接口必须能筛，
+        而且必须把**链是否完整**一起返回——只给一份列表，看不出它有没有被改过。
+        '''
+
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
-        events = read_events(session, object_type=object_type, object_id=object_id, limit=limit)
+        try:
+            events = read_events(session, object_type=object_type, object_id=object_id,
+                                 actor_id=actor_id, action=action, since=since, until=until,
+                                 limit=limit)
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
         AuditTrail(session).record(actor_id=p.user_id, action='read', object_type='audit_trail', object_id=object_id or object_type or '*', trace_id=p.trace_id)
         ok, broken = verify_chain(session)
-        return {'data': [{'seq': e.seq, 'action': e.action, 'object_type': e.object_type, 'object_id': e.object_id, 'outcome': e.outcome, 'occurred_at': e.occurred_at.isoformat()} for e in events], 'meta': {'chain_ok': ok, 'broken_seq': broken}}
+        return {'data': [_audit_row(e) for e in events],
+                'meta': {'chain_ok': ok, 'broken_seq': broken, 'count': len(events),
+                         'filters': {'object_type': object_type or '', 'object_id': object_id or '',
+                                     'actor_id': actor_id or '', 'action': action or '',
+                                     'since': since or '', 'until': until or ''}}}
+
+    @app.get(f'/api/{API_VERSION}/gov/audit/export')
+    def audit_export(object_type: str | None=Query(default=None), object_id: str | None=Query(default=None),
+                     actor_id: str | None=Query(default=None), action: str | None=Query(default=None),
+                     since: str | None=Query(default=None), until: str | None=Query(default=None),
+                     limit: int=Query(default=500, le=5000), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''导出审计记录（CSV）。导出本身也留痕——谁把审计导走了，同样是审计问题。'''
+
+        import csv
+        import io as _io
+        from fastapi import Response
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
+        try:
+            events = read_events(session, object_type=object_type, object_id=object_id,
+                                 actor_id=actor_id, action=action, since=since, until=until,
+                                 limit=limit)
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        AuditTrail(session).record(actor_id=p.user_id, action='export', object_type='audit_trail',
+                                   object_id=object_id or object_type or '*', trace_id=p.trace_id,
+                                   after={'count': len(events), 'format': 'csv'})
+        ok, broken = verify_chain(session)
+        buffer = _io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=['seq', 'occurred_at', 'actor_id', 'action',
+                                                    'object_type', 'object_id', 'outcome',
+                                                    'reason', 'trace_id', 'chain_hash'],
+                                lineterminator='\n')
+        writer.writeheader()
+        for event in events:
+            row = _audit_row(event)
+            writer.writerow({key: row.get(key, '') for key in writer.fieldnames})
+        # 带 BOM：Excel 直接双击打开不会是乱码；内容仍是标准 CSV
+        payload = '\ufeff' + buffer.getvalue()
+        headers = {'X-Audit-Chain-Ok': 'true' if ok else 'false'}
+        if broken is not None:
+            headers['X-Audit-Broken-Seq'] = str(broken)
+        return Response(content=payload, media_type='text/csv; charset=utf-8',
+                        headers={**headers, 'Content-Disposition':
+                                 'attachment; filename="audit-trail.csv"'})
+
 
     @app.post(f'/api/{API_VERSION}/prj/projects', status_code=201)
     def create_project(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1171,7 +1240,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

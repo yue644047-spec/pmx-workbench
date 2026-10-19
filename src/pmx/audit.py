@@ -212,8 +212,24 @@ def verify_chain(session: Session) -> tuple[bool, int | None]:
     return True, None
 
 
+def _day_bound(value: str, *, end: bool) -> str:
+    """把日期补成当天 00:00 / 23:59:59.999999（UTC）。
+
+    为什么按字符串比而不是按 datetime 比：`occurred_at` 在不同数据库上
+    时区往返表示不一致（SQLite 会丢 +00:00），按它比较会得出「查不到今天的记录」。
+    `occurred_at_iso` 是我们自己写下的规范化 UTC 字符串，字典序即时间序。
+    """
+    text = value.strip()
+    if not text:
+        raise ValueError("时间边界不能为空")
+    if len(text) == 10:                       # YYYY-MM-DD
+        return f"{text}T23:59:59.999999+00:00" if end else f"{text}T00:00:00+00:00"
+    return text
+
+
 def read_events(session: Session, *, actor_id: str | None = None, object_type: str | None = None,
                 object_id: str | None = None, action: str | None = None,
+                since: str | None = None, until: str | None = None,
                 limit: int = 200) -> list[AuditEvent]:
     stmt = select(AuditEvent).order_by(AuditEvent.seq.desc()).limit(limit)
     if actor_id:
@@ -222,6 +238,10 @@ def read_events(session: Session, *, actor_id: str | None = None, object_type: s
         stmt = stmt.where(AuditEvent.object_type == object_type)
     if object_id:
         stmt = stmt.where(AuditEvent.object_id == object_id)
+    if since:
+        stmt = stmt.where(AuditEvent.occurred_at_iso >= _day_bound(since, end=False))
+    if until:
+        stmt = stmt.where(AuditEvent.occurred_at_iso <= _day_bound(until, end=True))
     if action:
         stmt = stmt.where(AuditEvent.action == action)
     return list(session.execute(stmt).scalars())

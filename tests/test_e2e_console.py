@@ -58,14 +58,25 @@ def _wait_ready(url: str, timeout: float = 40.0) -> bool:
 
 
 @pytest.fixture(scope="module")
-def served_app():
-    """起一个真实服务（单人模式），跑完关掉。"""
+def served_app(tmp_path_factory):
+    """起一个真实服务（单人模式），跑完关掉。
+
+    用**独立临时库**而不是开发库：早先直接吃 `.data/pmx-dev.db`，
+    跑全量测试时它和别的用例共用，偶尔撞锁或读到上一轮残留，
+    表现成「单独跑绿、一起跑红」的假抖动。
+    """
     if not CONSOLE.exists():
         _unavailable("前端未构建：先跑 npx vite build")
+    database = tmp_path_factory.mktemp("e2e") / "e2e.db"
     port = _free_port()
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PMX_SOLO_MODE"] = "1"
+    env["PMX_DB_URL"] = f"sqlite+pysqlite:///{database}"
+    seeded = subprocess.run([sys.executable, "-m", "pmx.bootstrap"], cwd=str(ROOT),
+                            env=env, capture_output=True, text=True)
+    if seeded.returncode != 0:
+        _unavailable(f"种子数据失败：{seeded.stderr[-400:]}")
     process = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "pmx.api.app:app", "--port", str(port),
          "--log-level", "warning"],
@@ -119,9 +130,41 @@ def test_登录后能看到工作台骨架(served_app, browser):
     page.close()
 
 
+def _create_project(page, code: str) -> None:
+    """在页面里用已登录的令牌建一个项目，然后刷新让概览选中它。"""
+    result = page.evaluate(
+        """async (code) => {
+            const res = await fetch('/api/v1/prj/projects', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({code, name: code + ' 冒烟项目',
+                    indication: '示例适应症',
+                    region: 'NMPA', data_class: '受控', owner_id: 'admin',
+                    compliance_owner_id: 'compliance.officer'}),
+            });
+            return {status: res.status, text: await res.text()};
+        }""", code)
+    assert result["status"] in (200, 201), f"建项目失败：HTTP {result['status']} {result['text'][:300]}"
+    page.reload(wait_until="networkidle")
+    page.wait_for_timeout(1500)
+
+
+def test_没有项目时给出下一步而不是无限转圈(served_app, browser):
+    """没有项目时，需要项目的屏必须说清「先选项目」，不能一直显示"读取中"。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    page.locator('[data-testid="tree-datasets"]').click()
+    page.wait_for_timeout(1500)
+    assert page.locator('[data-testid="project-required"]').count() == 1
+    assert "先选一个项目" in page.inner_text("body")
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def test_运行列表页能打开(served_app, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)
+    _create_project(page, "P-E2E-RUN")
     page.locator('[data-testid="tree-runs"]').click()
     page.wait_for_timeout(2000)
     body = page.inner_text("body")
@@ -135,10 +178,26 @@ def test_运行列表页能打开(served_app, browser):
 def test_模型库页能打开(served_app, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)
+    _create_project(page, "P-E2E-MODEL")
     page.locator('[data-testid="tree-models"]').click()
     page.wait_for_timeout(2000)
     body = page.inner_text("body")
     assert "模型库" in body
     assert ("控制流" in body) or ("还没有模型" in body)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
+def test_审计页能看到链校验结果与记录(served_app, browser):
+    """审计屏必须把「哈希链是否完整」摆在记录上面，而不是只给一张表。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    page.locator('[data-testid="tree-audit"]').click()
+    page.wait_for_timeout(2500)
+    status = page.locator('[data-testid="audit-chain-status"]')
+    assert status.count() == 1, "审计页缺少链校验状态"
+    assert "哈希链" in status.inner_text()
+    assert page.locator('[data-testid="audit-table"]').count() == 1, "审计记录表没渲染出来"
+    assert page.locator('[data-testid="audit-export"]').count() == 1, "缺少导出入口"
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

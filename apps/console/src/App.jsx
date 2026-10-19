@@ -19,6 +19,7 @@ import { CheckmarkFilled, ErrorFilled, Time, WarningAltFilled } from "@carbon/ic
 import DatasetView from "./DatasetView.jsx";
 import NlmeView from "./NlmeView.jsx";
 import QualityView from "./QualityView.jsx";
+import AuditView from "./AuditView.jsx";
 import EngineView from "./EngineView.jsx";
 import ReportView from "./ReportView.jsx";
 import ReproduceView from "./ReproduceView.jsx";
@@ -56,6 +57,11 @@ function stateVisual(state, reached) {
 function formatRate(value) {
   return `${(Number(value || 0) * 100).toFixed(1)}%`;
 }
+
+// 需要项目的屏：没有项目时统一给「先选一个项目」，不要各屏各写一套空态。
+// chain 不在其中：它本来就要在「还没建项目」时显示链路起点。
+const PROJECT_TABS = new Set(["datasets", "intake", "nlme", "runs", "models",
+                              "report", "quality", "reproduce"]);
 
 export default function App() {
   const [overview, setOverview] = useState(null);
@@ -159,13 +165,17 @@ export default function App() {
     if (!code) return;
     const name = window.prompt("项目名称（例如 某创新药 I 期）");
     if (!name) return;
+    // 适应症是立项材料的必填项：服务端缺它会直接 400（PRJ.FIELD_MISSING）。
+    // 早先这里写死空字符串，等于「新建项目」这个按钮从来没成功过。
+    const indication = window.prompt("适应症（必填，例如 2 型糖尿病）");
+    if (!indication) return;
     // 负责人 = 当前登录的人。写死 admin 会让 u-dm 建的项目归到别人名下（P0-5）
     const currentUser = getUserId();
     try {
       const res = await fetch("/api/v1/prj/projects", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ code, name, indication: "", region: "NMPA",
+        body: JSON.stringify({ code, name, indication, region: "NMPA",
                                data_class: "受控", owner_id: currentUser,
                                compliance_owner_id: "compliance.officer" }),
       });
@@ -241,24 +251,41 @@ export default function App() {
         </div>
       )}
 
-      {tab === "models" && <ModelView projectId={overview?.project || ""} />}
+      {/* 需要项目的屏：没有项目时给一句「先选项目」，而不是无限转圈。
+          以前这些视图拿到空 projectId 就直接发请求或一直 loading，
+          看起来像坏了，其实是没东西可看。 */}
+      {PROJECT_TABS.has(tab) && !overview?.project && (
+        <section className="pmx-section" data-testid="project-required">
+          <h2>先选一个项目</h2>
+          <p className="pmx-muted">
+            数据、分析、结果、报告都挂在项目下。没有项目时这些屏没有内容可看，
+            所以这里不假装在加载。
+          </p>
+          <div className="pmx-actions">
+            <Button size="sm" onClick={createProject}>建一个项目</Button>
+          </div>
+        </section>
+      )}
 
-      {tab === "runs" && <RunView projectId={overview?.project || ""} />}
+      {overview?.project && tab === "models" && <ModelView projectId={overview.project} />}
 
-      {tab === "intake" && (
+      {overview?.project && tab === "runs" && <RunView projectId={overview.project} />}
+
+      {overview?.project && tab === "intake" && (
         <>
           <TeamStrip members={team} meta={teamMeta} allowed={allowedModules} onGoTo={setTab} />
-          <IntakeView projectId={overview?.project || ""}
+          <IntakeView projectId={overview.project}
                       onGoTo={(key) => setTab(key)} />
         </>
       )}
 
-      {tab === "datasets" && <DatasetView projectId={overview?.project || ""} />}
-      {tab === "nlme" && <NlmeView projectId={overview?.project || ""} />}
-      {tab === "quality" && <QualityView projectId={overview?.project || ""} />}
+      {overview?.project && tab === "datasets" && <DatasetView projectId={overview.project} />}
+      {overview?.project && tab === "nlme" && <NlmeView projectId={overview.project} />}
+      {overview?.project && tab === "quality" && <QualityView projectId={overview.project} />}
+      {tab === "audit" && <AuditView />}
       {tab === "engine" && <EngineView />}
-      {tab === "report" && <ReportView projectId={overview?.project || ""} />}
-      {tab === "reproduce" && <ReproduceView projectId={overview?.project || ""} />}
+      {overview?.project && tab === "report" && <ReportView projectId={overview.project} />}
+      {overview?.project && tab === "reproduce" && <ReproduceView projectId={overview.project} />}
 
       {tab === "chain" && overview && (
         <>

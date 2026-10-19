@@ -28,12 +28,20 @@ def allowed_keys(client, user_id: str) -> list[str]:
 def test_管理员能看到全部入口(client):
     keys = allowed_keys(client, "admin")
     assert set(keys) == {"intake", "chain", "datasets", "nlme", "runs", "models", "report",
-                         "reproduce", "quality", "engine"}
+                         "reproduce", "quality", "audit", "engine"}
 
 
 def test_审阅人只看得到报告与质量门(client):
     keys = allowed_keys(client, "compliance.officer")
     assert set(keys) == {"report", "quality"}
+
+
+def test_审计员能看到审计入口(client):
+    client.post(f"{BASE}/gov/users", headers={"X-User-Id": "admin"},
+                json={"user_id": "u-audit", "display_name": "审计员", "department": "质量"})
+    client.post(f"{BASE}/gov/users/u-audit/roles", headers={"X-User-Id": "admin"},
+                json={"role": "审计员", "scope": "global"})
+    assert "audit" in allowed_keys(client, "u-audit")
 
 
 def test_查询可见性不写拒绝审计(client):
