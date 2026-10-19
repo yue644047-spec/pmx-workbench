@@ -607,6 +607,56 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         return {'data': {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes}}
 
+    @app.post(f'/api/{API_VERSION}/ana/nlme/diagnostics')
+    def nlme_diagnostics(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''先做多参数拟合，再给 bootstrap 置信区间与 VPC 预测检查。
+
+        为什么单开一个端点：点估计回答不了「这个 CL 有多不确定」「模型预测包不包得住实测」。
+        两个诊断都要重算很多次，调用方需要能限次，所以次数上限写在这里（bandwidth 也是成本）。
+        '''
+
+        from ..ana.nlme import NlmeMultiConfig, fit_clvka
+        from ..ana.nlme_diagnostics import (BootstrapConfig, VpcConfig, bootstrap_ci,
+                                            clamp_bootstrap_replicates, clamp_vpc_simulations,
+                                            vpc)
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        subjects = body.get('subjects', [])
+        try:
+            config = NlmeMultiConfig(**body.get('config', {}))
+        except TypeError as exc:
+            raise PlatformError(f'拟合配置字段不合法：{exc}') from exc
+        boot = body.get('bootstrap', {}) or {}
+        vpc_cfg = body.get('vpc', {}) or {}
+        replicates = clamp_bootstrap_replicates(boot.get('replicates', 100))
+        n_sim = clamp_vpc_simulations(vpc_cfg.get('n_sim', 300))
+        try:
+            fit = fit_clvka(subjects, config)
+            interval = bootstrap_ci(subjects, config,
+                                    boot=BootstrapConfig(replicates=replicates,
+                                                         seed=int(boot.get('seed', 20261019))),
+                                    base_fit=fit)
+            check = vpc(subjects, fit, config,
+                        vpc_config=VpcConfig(n_sim=n_sim, seed=int(vpc_cfg.get('seed', 20261019))))
+        except PermissionError as exc:
+            raise BusinessRule(str(exc)) from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {
+            'fit': {'cl': fit.cl, 'v': fit.v, 'ka': fit.ka, 'ofv': fit.ofv,
+                    'converged': fit.converged, 'estimated': list(fit.estimated)},
+            'bootstrap': {'estimates': interval.estimates,
+                          'ci': {name: list(bounds) for name, bounds in interval.ci.items()},
+                          'replicates': interval.replicates, 'n_success': interval.n_success,
+                          'n_failed': interval.n_failed, 'notes': interval.notes},
+            'vpc': {'overall_coverage': check.overall_coverage, 'n_sim': check.n_sim,
+                    'pi': check.pi,
+                    'bins': [{'label': item.label, 'n_observed': item.n_observed,
+                              'observed': item.observed, 'simulated': item.simulated,
+                              'coverage': item.coverage} for item in check.bins],
+                    'notes': check.notes}}}
+
     @app.get(f'/api/{API_VERSION}/gov/quality/records')
     def quality_records(project_id: str=Query(...), gate: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''返回该项目的质量门记录与对应签署，供「四眼与签署」一屏展示。
