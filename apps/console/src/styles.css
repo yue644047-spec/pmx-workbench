@@ -1201,3 +1201,16 @@
 @media (max-width: 900px) {
   .pmx-users__grant { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 导出屏：四个输入 + 按钮排一行，窄屏两列 */
+.pmx-export__form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 0.75rem 1rem;
+  margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 1100px) {
+  .pmx-export__form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

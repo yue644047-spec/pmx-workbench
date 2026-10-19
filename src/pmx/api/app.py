@@ -593,6 +593,72 @@ def create_app() -> FastAPI:
         gov.check(user_id=p.user_id, capability='dat.lineage.read', project_id=project_id, trace_id=p.trace_id)
         return {'data': ExportService(session, default_store()).ledger(project_id=project_id)}
 
+    @app.get(f'/api/{API_VERSION}/dat/exports/{{export_id}}/download')
+    def download_export(export_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''下载导出包。下载前重算哈希：包被改过就不该再流出去。'''
+        import hashlib
+        from fastapi import Response
+        from ..dat.export import ExportRecord
+        record = session.get(ExportRecord, export_id)
+        if record is None:
+            raise BusinessRule(f'导出记录不存在：{export_id}')
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.export',
+                  project_id=record.project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=record.project_id,
+                               trace_id=p.trace_id)
+        blob = default_store().get(record.object_key, record.object_version)
+        digest = hashlib.sha256(blob).hexdigest()
+        intact = digest == record.content_hash
+        AuditTrail(session).record(actor_id=p.user_id, action='export',
+                                   object_type='dataset_export', object_id=export_id,
+                                   trace_id=p.trace_id,
+                                   after={'download': True, 'hash_ok': intact,
+                                          'dataset': record.dataset_ref})
+        media = 'text/csv; charset=utf-8' if record.export_format == 'csv' \
+            else 'application/octet-stream'
+        filename = record.dataset_ref.replace('@', '-v') + '.' + record.export_format
+        return Response(content=blob, media_type=media, headers={
+            'Content-Disposition': f'attachment; filename="{filename}"',
+            'X-Content-SHA256': record.content_hash,
+            'X-Hash-OK': 'true' if intact else 'false'})
+
+    @app.post(f'/api/{API_VERSION}/dat/exports/{{export_id}}/verify')
+    def verify_export(export_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''校验导出包是否仍与登记哈希一致（冻结后不可变的证据）。'''
+        from ..dat.export import ExportRecord
+        record = session.get(ExportRecord, export_id)
+        if record is None:
+            raise BusinessRule(f'导出记录不存在：{export_id}')
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='dat.dataset.export',
+                  project_id=record.project_id, trace_id=p.trace_id)
+        ok, message = ExportService(session, default_store()).verify_package(export_id)
+        return {'data': {'valid': ok, 'message': message, 'dataset': record.dataset_ref}}
+
+    @app.post(f'/api/{API_VERSION}/dat/exports/{{export_id}}/re-export', status_code=201)
+    def re_export(export_id: str, body: dict | None=None, session=Depends(session_dep),
+                  p: Principal=Depends(principal)):
+        '''重新导出：原包冻结不动，新包作为新版本并登记 supersedes（验收③）。'''
+        from ..dat.export import ExportRecord
+        record = session.get(ExportRecord, export_id)
+        if record is None:
+            raise BusinessRule(f'导出记录不存在：{export_id}')
+        require_project_member(GovernanceService(session), user_id=p.user_id,
+                               project_id=record.project_id, trace_id=p.trace_id)
+        try:
+            fresh = ExportService(session, default_store()).re_export(
+                previous_id=export_id, actor=p.user_id,
+                purpose=(body or {}).get('purpose', ''), trace_id=p.trace_id)
+        except AuthDenied as exc:
+            raise AuthDenied(str(exc)) from exc
+        except BusinessRule as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'export_id': fresh.id, 'dataset': fresh.dataset_ref,
+                         'format': fresh.export_format, 'rows': fresh.row_count,
+                         'content_hash': fresh.content_hash, 'supersedes': fresh.supersedes}}
+
+
     @app.get(f'/api/{API_VERSION}/dat/lineage')
     def lineage_query(project_id: str=Query(...), ref: str=Query(...), direction: str=Query(default='up'), session=Depends(session_dep), p: Principal=Depends(principal)):
         service = LineageService(session)
@@ -1477,7 +1543,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

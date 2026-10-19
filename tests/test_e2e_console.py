@@ -225,6 +225,22 @@ def test_模型库页能打开(served_app, browser):
     page.close()
 
 
+def test_导出数据页有空态与台账入口(served_app, browser):
+    """导出屏：没有可导出的数据集时要说清楚，而不是给一个空表。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-EXP")
+    page.locator('[data-testid="tree-export"]').click()
+    page.wait_for_timeout(1500)
+    assert page.locator('[data-testid="export-form"]').count() == 1, "缺少导出表单"
+    body = page.inner_text("body")
+    assert "用途" in body
+    # 新项目没有导出记录：应当给空态说明，而不是空白
+    assert ("还没有导出记录" in body) or ("没有可导出的数据集" in body)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def test_用户与角色页能看到名单与矩阵警告(served_app, browser):
     """合规第一问是「现在谁能干什么」：名单与权限矩阵都要在界面上看得到。"""
     page = browser.new_page(viewport={"width": 1400, "height": 900})

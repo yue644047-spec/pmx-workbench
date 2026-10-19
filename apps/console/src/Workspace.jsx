@@ -17,6 +17,7 @@ export const TREE = [
   { key: "models", label: "模型（高级）", group: "算一算" },
   { key: "reproduce", label: "照论文重算一遍", group: "算一算" },
   { key: "report", label: "报告", group: "交付" },
+  { key: "export", label: "导出数据", group: "交付" },
   { key: "quality", label: "谁签过字", group: "交付" },
   { key: "audit", label: "审计记录", group: "交付" },
   { key: "users", label: "用户与角色", group: "设置" },
