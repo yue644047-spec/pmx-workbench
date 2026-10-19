@@ -1403,6 +1403,71 @@ def create_app() -> FastAPI:
         waiting = [m for m in members if m['state'] == 'waiting']
         return {'data': members, 'meta': {'count': len(members), 'waiting': len(waiting), 'blocked': sum((1 for m in members if m['state'] == 'blocked')), 'state': {'datasets': len(datasets), 'unlocked': len(unlocked), 'runs': len(runs), 'reports': len(reports), 'pendingReports': len(pending_reports), 'pendingGates': len(pending_gates)}}}
 
+    # ---------------- 注册申报域 /api/v1/reg ----------------
+
+    @app.post(f'/api/{API_VERSION}/reg/adam/adpc')
+    def reg_build_adpc(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''把长表浓度数据转成 ADaM 的 ADPC 数据集（不落库，只返回结构与内容）。
+
+        不落库是刻意的：ADaM 是**从原始数据可重算的派生结果**，落库会产生第二份真相。
+        需要留档时把返回的 JSON 存进项目对象存储，而不是塞进业务表。
+        '''
+
+        from ..reg.adam import AdamError, build_adpc as build_adam_adpc
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='reg.package.build', trace_id=p.trace_id)
+        study_id = str(body.get('study_id', '')).strip()
+        try:
+            dataset = build_adam_adpc(body.get('rows', []), study_id=study_id,
+                                      param_code=body.get('param_code', 'CONC'),
+                                      param_label=body.get('param_label', 'Concentration'),
+                                      unit=body.get('unit', 'ng/mL'))
+        except AdamError as exc:
+            raise BusinessRule(str(exc)) from exc
+        payload = dataset.as_dict()
+        payload['rows'] = dataset.rows
+        return {'data': payload}
+
+    @app.post(f'/api/{API_VERSION}/reg/packages', status_code=201)
+    def reg_build_package(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生成申报包（define.xml + 数据集 CSV），返回 base64。
+
+        包里**没有 XPT**：CDISC 递交要求 SAS Transport v5，本项目尚无写出能力。
+        这条限制同时写进包内 README，避免包流出后没人记得。
+        '''
+
+        import base64
+        import hashlib
+        from ..reg.adam import AdamError, build_adpc as build_adam_adpc
+        from ..reg.package import build_package
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='reg.package.build', trace_id=p.trace_id)
+        project_id = str(body.get('project_id', '')).strip()
+        if project_id:
+            require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                                   trace_id=p.trace_id)
+        study_id = str(body.get('study_id', '')).strip()
+        adpc = body.get('adpc') or {}
+        try:
+            dataset = build_adam_adpc(adpc.get('rows', []), study_id=study_id,
+                                      param_code=adpc.get('param_code', 'CONC'),
+                                      param_label=adpc.get('param_label', 'Concentration'),
+                                      unit=adpc.get('unit', 'ng/mL'))
+            payload = build_package([dataset], study_id=study_id,
+                                    study_name=body.get('study_name', ''))
+        except (AdamError, ValueError) as exc:
+            raise BusinessRule(str(exc)) from exc
+        digest = hashlib.sha256(payload).hexdigest()
+        AuditTrail(session).record(actor_id=p.user_id, action='create',
+                                   object_type='reg_package', object_id=f'{study_id}:ADPC',
+                                   trace_id=p.trace_id,
+                                   after={'sha256': digest, 'size': len(payload),
+                                          'format': 'csv+define-xml'})
+        return {'data': {'filename': f'{study_id or "study"}-package.zip',
+                         'size': len(payload), 'sha256': digest,
+                         'content_base64': base64.b64encode(payload).decode('ascii'),
+                         'datasets': [dataset.as_dict()]}}
+
     from pathlib import Path as _Path
     from fastapi.responses import FileResponse, HTMLResponse
     from fastapi.staticfiles import StaticFiles

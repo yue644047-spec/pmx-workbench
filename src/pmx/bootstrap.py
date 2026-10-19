@@ -98,6 +98,14 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("rep.report.approve", "批准人"),
     ("rep.report.archive", "系统管理员"),
     ("rep.report.archive", "数据管理员"),
+    # 注册申报（S2 收口）：ADaM 构建与申报包
+    # 只给「建模科学家」和「系统管理员」构建权：申报包一旦流出，内容就代表公司口径
+    ("reg.package.build", "系统管理员"),
+    ("reg.package.build", "建模科学家"),
+    ("reg.package.read", "系统管理员"),
+    ("reg.package.read", "审阅人"),
+    ("reg.package.read", "批准人"),
+    ("reg.package.read", "数据管理员"),
 )
 
 
