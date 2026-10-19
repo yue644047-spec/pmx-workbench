@@ -223,6 +223,117 @@ def create_app() -> FastAPI:
         GovernanceService(session).disable_user(user_id=user_id, actor=p.user_id)
         return {'data': {'user_id': user_id, 'active': False}}
 
+    @app.get(f'/api/{API_VERSION}/gov/users')
+    def list_users(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''用户与角色一览：给「谁在这个平台上、各是什么角色」一个入口。
+
+        以前加人、分配角色只能直接调接口，界面里看不到名单——
+        合规检查第一件事就是问「现在谁能干什么」。
+        '''
+        from sqlalchemy import select as sa_select
+        from ..gov.models import User, UserRole
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.user.read', trace_id=p.trace_id)
+        roles: dict[str, list[dict]] = {}
+        for link in session.execute(sa_select(UserRole)).scalars():
+            if link.revoked_at is not None:
+                continue                       # 回收是软删：只列还在生效的绑定
+            roles.setdefault(link.user_id, []).append(
+                {'role': link.role, 'scope': link.scope, 'project_id': link.project_id})
+        users = session.execute(sa_select(User).order_by(User.id)).scalars()
+        return {'data': [{'user_id': user.id, 'display_name': user.display_name,
+                          'department': user.department, 'active': user.active,
+                          'qualified': user.qualified, 'roles': roles.get(user.id, [])}
+                         for user in users],
+                'meta': {'count': len(roles), 'system_roles': list(SYSTEM_ROLES)}}
+
+    @app.delete(f'/api/{API_VERSION}/gov/users/{{user_id}}/roles')
+    def revoke_role(user_id: str, role: str=Query(...), project_id: str=Query(default=''),
+                    session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''撤销角色。与授予共用 `gov.role.grant` 能力位——能发就得能收。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.role.grant', trace_id=p.trace_id)
+        try:
+            gov.revoke_role(user_id=user_id, role=role, actor=p.user_id, project_id=project_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'user_id': user_id, 'role': role, 'revoked': True}}
+
+    # 权限矩阵的状态机在领域层是英文常量；界面要中文，翻译只放在这一处
+    _MATRIX_STATUS_TEXT = {'draft': '草稿', 'reviewed': '已复核', 'approved': '已定稿'}
+
+    @app.get(f'/api/{API_VERSION}/gov/matrix')
+    def list_matrix(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''权限矩阵的版本与状态：改权限要走「起草 → 复核 → 生效」，这里能看见每一步。'''
+        from sqlalchemy import select as sa_select
+        from ..gov.models import MatrixVersion, PermissionEntry
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.matrix.write', trace_id=p.trace_id)
+        versions = list(session.execute(
+            sa_select(MatrixVersion).order_by(MatrixVersion.version.desc())).scalars())
+        active = gov.active_matrix()
+        entries = []
+        if active is not None:
+            entries = [{'role': row.role, 'capability': row.capability, 'effect': row.effect}
+                       for row in session.execute(
+                           sa_select(PermissionEntry).where(
+                               PermissionEntry.version == active.version)).scalars()]
+        return {'data': [{'version': row.version, 'status': row.status, 'status_text': _MATRIX_STATUS_TEXT.get(row.status, row.status),
+                          'author': row.author_id, 'reviewer': row.reviewer_id,
+                          'published_at': row.published_at.isoformat() if row.published_at else ''}
+                         for row in versions],
+                'meta': {'active': active.version if active else None,
+                         'active_entries': entries}}
+
+    @app.post(f'/api/{API_VERSION}/gov/matrix', status_code=201)
+    def draft_matrix(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''起草权限矩阵版本。entries 每条是 {role, capability, effect}。'''
+        from ..gov.models import SYSTEM_ROLES as _ROLES
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.matrix.write', trace_id=p.trace_id)
+        raw = body.get('entries', [])
+        if not raw:
+            raise BusinessRule('矩阵不能为空：至少一条 {role, capability, effect}')
+        entries: list[tuple[str, str, str]] = []
+        for item in raw:
+            role = str(item.get('role', '')).strip()
+            capability = str(item.get('capability', '')).strip()
+            effect = str(item.get('effect', 'allow')).strip()
+            if not role or not capability:
+                raise BusinessRule('每条权限项都要有 role 与 capability')
+            if role not in _ROLES:
+                raise BusinessRule(f'未知角色：{role}（只接受八类系统角色）')
+            if effect not in ('allow', 'deny'):
+                raise BusinessRule(f'effect 只能是 allow/deny：{effect}')
+            entries.append((role, capability, effect))
+        try:
+            version = gov.draft_matrix(author=p.user_id, entries=entries)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'version': version.version, 'status': version.status, 'status_text': _MATRIX_STATUS_TEXT.get(version.status, version.status)}}
+
+    @app.post(f'/api/{API_VERSION}/gov/matrix/{{version}}/review')
+    def review_matrix(version: int, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''复核矩阵：起草人不得复核自己起草的版本（四眼）。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.matrix.review', trace_id=p.trace_id)
+        try:
+            row = gov.review_matrix(version=version, reviewer=p.user_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'version': row.version, 'status': row.status, 'status_text': _MATRIX_STATUS_TEXT.get(row.status, row.status)}}
+
+    @app.post(f'/api/{API_VERSION}/gov/matrix/{{version}}/publish')
+    def publish_matrix(version: int, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生效：未经复核的版本一律拒绝（GOV-02 验收③）。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.matrix.publish', trace_id=p.trace_id)
+        try:
+            row = gov.publish_matrix(version=version, actor=p.user_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'version': row.version, 'status': row.status, 'status_text': _MATRIX_STATUS_TEXT.get(row.status, row.status)}}
+
     @app.post(f'/api/{API_VERSION}/gov/session/refresh')
     def refresh(session=Depends(session_dep), p: Principal=Depends(principal)):
         return {'data': GovernanceService(session).refresh_token(user_id=p.user_id)}
@@ -1366,7 +1477,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

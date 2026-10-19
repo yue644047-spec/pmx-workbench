@@ -23,6 +23,14 @@ COMPLIANCE = "compliance.officer"
 # P1 首批能力：能建账号、能授权、能查审计、能建项目
 BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("gov.user.create", "系统管理员"),
+    # 用户名单与权限矩阵：能看名单的人少，改矩阵更要四眼（起草 / 复核 / 生效各一个能力位）
+    ("gov.user.read", "系统管理员"),
+    ("gov.user.read", "审计员"),
+    ("gov.matrix.write", "系统管理员"),
+    ("gov.matrix.review", "系统管理员"),
+    ("gov.matrix.review", "审阅人"),
+    ("gov.matrix.publish", "系统管理员"),
+    ("gov.matrix.publish", "审阅人"),
     ("gov.role.grant", "系统管理员"),
     ("gov.audit.read", "系统管理员"),
     ("gov.audit.read", "审计员"),

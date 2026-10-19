@@ -21,6 +21,7 @@ import NlmeView from "./NlmeView.jsx";
 import QualityView from "./QualityView.jsx";
 import AuditView from "./AuditView.jsx";
 import MappingView from "./MappingView.jsx";
+import UsersView from "./UsersView.jsx";
 import EngineView from "./EngineView.jsx";
 import ReportView from "./ReportView.jsx";
 import ReproduceView from "./ReproduceView.jsx";
@@ -285,6 +286,7 @@ export default function App() {
       {overview?.project && tab === "nlme" && <NlmeView projectId={overview.project} />}
       {overview?.project && tab === "quality" && <QualityView projectId={overview.project} />}
       {tab === "audit" && <AuditView />}
+      {tab === "users" && <UsersView projects={overview?.projects || []} />}
       {tab === "engine" && <EngineView />}
       {overview?.project && tab === "report" && <ReportView projectId={overview.project} />}
       {overview?.project && tab === "reproduce" && <ReproduceView projectId={overview.project} />}

@@ -19,6 +19,7 @@ export const TREE = [
   { key: "report", label: "报告", group: "交付" },
   { key: "quality", label: "谁签过字", group: "交付" },
   { key: "audit", label: "审计记录", group: "交付" },
+  { key: "users", label: "用户与角色", group: "设置" },
   { key: "engine", label: "设置（高级）", group: "设置" },
 ];
 

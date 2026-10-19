@@ -225,6 +225,24 @@ def test_模型库页能打开(served_app, browser):
     page.close()
 
 
+def test_用户与角色页能看到名单与矩阵警告(served_app, browser):
+    """合规第一问是「现在谁能干什么」：名单与权限矩阵都要在界面上看得到。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    page.locator('[data-testid="tree-users"]').click()
+    page.wait_for_timeout(2000)
+    assert page.locator('[data-testid="users-table"]').count() == 1, "用户名单没渲染出来"
+    body = page.inner_text('[data-testid="users-table"]')
+    assert "admin" in body
+    assert "系统管理员" in body
+    assert page.locator('[data-testid="user-role-grant"]').count() == 1, "缺少角色分配区"
+    warning = page.inner_text('[data-testid="matrix-warning"]')
+    assert "整体替换" in warning, "矩阵的替换语义必须在界面上说清"
+    assert page.locator('[data-testid="matrix-entries"]').count() == 1
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def test_审计页能看到链校验结果与记录(served_app, browser):
     """审计屏必须把「哈希链是否完整」摆在记录上面，而不是只给一张表。"""
     page = browser.new_page(viewport={"width": 1400, "height": 900})
