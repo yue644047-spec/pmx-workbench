@@ -22,6 +22,10 @@ ocr = [
     "paddleocr>=2.7",
     "paddlepaddle>=2.6",
 ]
+# PostgreSQL 驱动：VAL/PROD 与 PG 门禁需要；DEV 用 SQLite 时不必装
+postgres = [
+    "psycopg[binary]>=3.2",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

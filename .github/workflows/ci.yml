@@ -155,6 +155,42 @@ jobs:
           name: console-screenshot
           path: docs/前端截图/ci.png
 
+  postgres:
+    name: PostgreSQL（迁移 + RLS + 审计只追加）
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pmx
+          POSTGRES_PASSWORD: pmx
+          POSTGRES_DB: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U pmx"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      PMX_TEST_PG_URL: postgresql+psycopg://pmx:pmx@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: 安装依赖（含 PostgreSQL 驱动）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,postgres]"
+      - name: 生成 PostgreSQL 落地脚本
+        run: python infra/db/gen_schema.py
+      - name: 迁移与 RLS 门禁（SQLite 上验不出这些）
+        env:
+          PYTHONPATH: src
+        run: python -m pytest tests/test_pg.py -q
+
   kernel:
     name: 共享内核（C++20 构建 + 双实现交叉验证）
     runs-on: ubuntu-latest
