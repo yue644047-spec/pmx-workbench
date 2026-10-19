@@ -1,4 +1,5 @@
-'''应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
+# -*- coding: utf-8 -*-
+"""应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
 
 网关口径（API-01 验收）：统一响应结构、统一错误模型（RFC 9457 `application/problem+json`）、
 trace_id 贯通；本模块是**应用服务侧**的实现，生产部署时前面还有自研网关（OpenResty 扩展）
@@ -6,26 +7,30 @@ trace_id 贯通；本模块是**应用服务侧**的实现，生产部署时前�
 
 接口分组按十域组织（API-02）：本文件先落地 治理（gov）与 项目（prj）两域，
 其余域按同一分组前缀扩展（`/api/v1/<域>/...`），未登记在接口清单的端点不得对外发布。
-'''
+"""
 
 from __future__ import annotations
+
 import os
 import time
 import uuid
 from collections import defaultdict, deque
 from typing import Any
-from fastapi import (Depends, FastAPI, Header, Query, Request)
+
+from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse
-from ..audit import (AuditTrail, flush_pending, read_events, verify_chain)
+
+from ..audit import AuditTrail, flush_pending, read_events, verify_chain
 from ..config import get_settings
-from ..db import (create_all, get_engine, session_scope)
+from ..db import create_all, get_engine, session_scope
 from ..ana.review import ReviewService
 from ..ai.client import gateway_from_env
 from ..ai.gateway import AiGateway
 from ..ana.service import AnalysisService
 from ..dat.service import DatasetService
 from . import copy as console_copy
-from ..errors import (AuthDenied, BusinessRule, EndpointNotRegistered, PlatformError, RateLimited, Unauthenticated)
+from ..errors import (AuthDenied, BusinessRule, EndpointNotRegistered, PlatformError,
+                      RateLimited, Unauthenticated)
 from ..errors import AuthDenied as Unauthorized
 from ..dat.export import ExportService
 from ..dat.lineage import LineageService
@@ -45,18 +50,30 @@ from ..storage import default_store
 from ..gov.models import SYSTEM_ROLES, User
 from ..gov.service import GovernanceService, describe_roles
 from ..prj.service import ProjectService
-API_VERSION = 'v1'
+
+API_VERSION = "v1"
+
 
 class RateLimiter:
-    '''按调用方 + 服务维度的滑动窗口限流（API-03）。
+    """按调用方 + 服务维度的滑动窗口限流（API-03）。
 
     DEV 用进程内计数；生产把计数落 Redis（技术方案 3.3.3），阈值按服务配置
     （具体数值属部署期标定值，见技术方案 9.1）。
-    '''
+    """
 
-    def __init__(self, limit_per_minute: int | None=None) -> None:
-        self.limit = limit_per_minute or int(os.getenv('PMX_RATE_LIMIT_PER_MIN', '600'))
-        self.hits = defaultdict(deque)
+    def __init__(self, limit_per_minute: int | None = None) -> None:
+        self.limit = limit_per_minute or int(os.getenv("PMX_RATE_LIMIT_PER_MIN", "600"))
+        self.hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        window = self.hits[key]
+        while window and now - window[0] > 60:
+            window.popleft()
+        if len(window) >= self.limit:
+            raise RateLimited("请求过于频繁，请稍后重试")
+        window.append(now)
+
 
     def check(self, key: str) -> None:
         now = time.monotonic()
@@ -80,30 +97,38 @@ def _trace_id(request: Request) -> str:
     return uuid.uuid4().hex
 
 def create_app() -> FastAPI:
-    app = FastAPI(title='PMX Workbench API', version='0.1.0', description='定量药理学工作台 · 应用服务层（十域分组，接口定义即平台契约）')
+    app = FastAPI(title="PMX Workbench API", version="0.1.0",
+                  description="定量药理学工作台 · 应用服务层（十域分组，接口定义即平台契约）")
     limiter = RateLimiter()
-    @app.middleware('http')
+
+    @app.middleware("http")
     async def trace_and_rate(request: Request, call_next):
         request.state.trace_id = _trace_id(request)
         try:
-            limiter.check(f'{request.client.host if request.client else 'local'}:{request.url.path}')
+            limiter.check(f"{request.client.host if request.client else 'local'}:{request.url.path}")
         except PlatformError as exc:
             exc.trace_id = request.state.trace_id
-            return JSONResponse(status_code=exc.status, content=exc.to_problem(), media_type='application/problem+json')
+            return JSONResponse(status_code=exc.status, content=exc.to_problem(),
+                                media_type="application/problem+json")
         response = await call_next(request)
-        response.headers['X-Trace-Id'] = request.state.trace_id
+        response.headers["X-Trace-Id"] = request.state.trace_id
         return response
 
     @app.exception_handler(PlatformError)
     async def platform_error_handler(request: Request, exc: PlatformError):
+        # 请求收尾：业务事务此时已回滚/关闭，把暂存的拒绝类审计补写进库
+        # （DEV 的 SQLite 单写者限制下会走到暂存，PostgreSQL 上通常无待写项）
         flush_pending()
-        exc.trace_id = getattr(request.state, 'trace_id', '')
+        exc.trace_id = getattr(request.state, "trace_id", "")
         exc.instance = str(request.url.path)
-        return JSONResponse(status_code=exc.status, content=exc.to_problem(), media_type='application/problem+json')
+        return JSONResponse(status_code=exc.status, content=exc.to_problem(),
+                            media_type="application/problem+json")
 
-    @app.on_event('startup')
-    def _startup() -> None:
+    @app.on_event("startup")
+    def _startup() -> None:  # pragma: no cover - 启动钩子
         create_all(get_engine())
+
+    # ---------------- 依赖 ----------------
 
     def session_dep():
         with session_scope() as session:
@@ -114,15 +139,16 @@ def create_app() -> FastAPI:
             self.user_id = user_id
             self.trace_id = trace_id
 
-
-    def principal(request: Request, x_user_id: str | None=Header(default=None), authorization: str | None=Header(default=None), session=Depends(session_dep)) -> Principal:
-        '''凭据校验：缺失或无效一律 401；「有凭据但无权限」才是 403（API-01 验收①）。'''
-
+    def principal(request: Request, x_user_id: str | None = Header(default=None),
+                  authorization: str | None = Header(default=None),
+                  session=Depends(session_dep)) -> Principal:
+        """凭据校验：缺失或无效一律 401；「有凭据但无权限」才是 403（API-01 验收①）。"""
         from ..gov.auth import STORE
-        user_id = ''
-        if authorization and authorization.lower().startswith('bearer '):
+
+        user_id = ""
+        if authorization and authorization.lower().startswith("bearer "):
             try:
-                token = STORE.verify(authorization.split(' ', 1)[1].strip())
+                token = STORE.verify(authorization.split(" ", 1)[1].strip())
             except PermissionError as exc:
                 raise Unauthenticated(str(exc)) from exc
             user_id = token.user_id
@@ -130,45 +156,52 @@ def create_app() -> FastAPI:
         elif x_user_id and get_settings().allow_dev_identity:
             # DEV 身份注入：仅开发/测试使用，trace 里标明来源便于审计区分
             user_id = x_user_id
-            request.state.auth_source = 'header-dev'
+            request.state.auth_source = "header-dev"
         elif x_user_id:
             # VAL/PROD 一律不认自报身份：这个头能伪造成任何账号（P0-2）
-            raise Unauthenticated('当前环境不接受 X-User-Id，请使用 Bearer 令牌')
+            raise Unauthenticated("当前环境不接受 X-User-Id，请使用 Bearer 令牌")
         else:
-            raise Unauthenticated('缺少认证凭据')
+            raise Unauthenticated("缺少认证凭据")
         user = session.get(User, user_id)
         if user is None or not user.active:
-            raise Unauthenticated('凭据无效或账号已停用')
-        return Principal(user_id, getattr(request.state, 'trace_id', ''))
+            raise Unauthenticated("凭据无效或账号已停用")
+        return Principal(user_id, getattr(request.state, "trace_id", ""))
 
     def require_project_member(gov, *, user_id: str, project_id: str, trace_id: str) -> None:
-        '''列表类接口的 fail-closed 闸门：调用方必须在该项目有角色（或持全局角色）。
+        """列表类接口的 fail-closed 闸门：调用方必须在该项目有角色（或持全局角色）。
 
         没有这个检查，非成员查别的项目会拿到 200 + 空列表——今天不泄露数据，
         但「查不到」与「无权」混在一起，界面上分不清，审计时也说不清。
-        '''
-
+        """
         roles = gov.effective_roles(user_id, project_id)
         if not roles:
-            raise Unauthorized('无权访问该项目')
+            raise Unauthorized("无权访问该项目")
 
-    @app.get(f'/api/{API_VERSION}/gov/roles')
-    def list_roles(p: Principal=Depends(principal)):
-        return {'data': describe_roles(), 'meta': {'system_roles': list(SYSTEM_ROLES)}}
+    # ---------------- 治理域 /api/v1/gov ----------------
 
-    @app.post(f'/api/{API_VERSION}/gov/users', status_code=201)
-    def create_user(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+    @app.get(f"/api/{API_VERSION}/gov/roles")
+    def list_roles(p: Principal = Depends(principal)):
+        return {"data": describe_roles(), "meta": {"system_roles": list(SYSTEM_ROLES)}}
+
+    @app.post(f"/api/{API_VERSION}/gov/users", status_code=201)
+    def create_user(body: dict[str, Any], session=Depends(session_dep),
+                    p: Principal = Depends(principal)):
         gov = GovernanceService(session)
-        gov.check(user_id=p.user_id, capability='gov.user.create', trace_id=p.trace_id)
-        user = gov.create_user(user_id=body['user_id'], display_name=body.get('display_name', ''), department=body.get('department', ''), qualified=bool(body.get('qualified', False)), actor=p.user_id)
-        return {'data': {'user_id': user.id, 'active': user.active}}
+        gov.check(user_id=p.user_id, capability="gov.user.create", trace_id=p.trace_id)
+        user = gov.create_user(user_id=body["user_id"], display_name=body.get("display_name", ""),
+                               department=body.get("department", ""),
+                               qualified=bool(body.get("qualified", False)), actor=p.user_id)
+        return {"data": {"user_id": user.id, "active": user.active}}
 
-    @app.post(f'/api/{API_VERSION}/gov/users/{{user_id}}/roles', status_code=201)
-    def grant_role(user_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+    @app.post(f"/api/{API_VERSION}/gov/users/{{user_id}}/roles", status_code=201)
+    def grant_role(user_id: str, body: dict[str, Any], session=Depends(session_dep),
+                   p: Principal = Depends(principal)):
         gov = GovernanceService(session)
-        gov.check(user_id=p.user_id, capability='gov.role.grant', trace_id=p.trace_id)
-        link = gov.grant_role(user_id=user_id, role=body['role'], actor=p.user_id, scope=body.get('scope', 'global'), project_id=body.get('project_id', ''))
-        return {'data': {'user_id': user_id, 'role': link.role, 'scope': link.scope}}
+        gov.check(user_id=p.user_id, capability="gov.role.grant", trace_id=p.trace_id)
+        link = gov.grant_role(user_id=user_id, role=body["role"], actor=p.user_id,
+                              scope=body.get("scope", "global"),
+                              project_id=body.get("project_id", ""))
+        return {"data": {"user_id": user_id, "role": link.role, "scope": link.scope}}
 
     @app.post(f'/api/{API_VERSION}/gov/users/{{user_id}}/disable')
     def disable_user(user_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -851,41 +884,65 @@ def create_app() -> FastAPI:
             return {'data': info}
         return {'data': info}
 
-    @app.get(f'/api/{API_VERSION}/console/inbox')
-    def console_inbox(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
-        '''「待我处理」：从各域真实状态推导出**需要人动作**的事项。
+    @app.get(f"/api/{API_VERSION}/console/inbox")
+    def console_inbox(project_id: str = Query(...), session=Depends(session_dep),
+                      p: Principal = Depends(principal)):
+        """「待我处理」：从各域真实状态推导出**需要人动作**的事项。
 
         只收真正等人动手的：未锁库的数据集、待审批的报告、待复核/待批准的质量门。
         已完成的、只读的不进来——收件箱一进就满，等于没有。
-        '''
-
+        """
         from ..dat.models import DatasetVersion
         from ..gov.quality import GateRecord
         from ..rep.models import Report
         from sqlalchemy import select as sa_select
+
         gov = GovernanceService(session)
+        # 不按单一能力拦：待办是跨域的，谁有哪一项就给他哪一类。
+        # 早先硬要求 dat.dataset.read，导致批准人（只有 rep.report.read）连自己待批的报告都看不到。
         require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
-        can_read_data = gov.is_allowed(user_id=p.user_id, capability='dat.dataset.read', project_id=project_id)
-        can_read_report = gov.is_allowed(user_id=p.user_id, capability='rep.report.read', project_id=project_id)
-        can_read_gate = gov.is_allowed(user_id=p.user_id, capability='gov.gate.read', project_id=project_id)
-        items = []
-        unlocked = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id, DatasetVersion.locked.is_(False))).scalars() if can_read_data else []
+        can_read_data = gov.is_allowed(user_id=p.user_id, capability="dat.dataset.read",
+                                       project_id=project_id)
+        can_read_report = gov.is_allowed(user_id=p.user_id, capability="rep.report.read",
+                                         project_id=project_id)
+        can_read_gate = gov.is_allowed(user_id=p.user_id, capability="gov.gate.read",
+                                       project_id=project_id)
+
+        items: list[dict[str, Any]] = []
+        unlocked = session.execute(
+            sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id,
+                                            DatasetVersion.locked.is_(False))).scalars() \
+            if can_read_data else []
         for row in unlocked:
-            items.append({'kind': 'dataset_lock', 'target': 'datasets',
-                          'title': console_copy.INBOX_LOCK_TITLE.format(ref=row.ref),
-                          'hint': console_copy.INBOX_LOCK_HINT, 'ref': row.ref})
-        pending_reports = session.execute(sa_select(Report).where(Report.project_id == project_id, Report.state == '待审批')).scalars() if can_read_report else []
+            items.append({"kind": "dataset_lock", "target": "datasets",
+                          "title": console_copy.INBOX_LOCK_TITLE.format(ref=row.ref),
+                          "hint": console_copy.INBOX_LOCK_HINT,
+                          "ref": row.ref})
+        pending_reports = session.execute(
+            sa_select(Report).where(Report.project_id == project_id,
+                                    Report.state == "待审批")).scalars() \
+            if can_read_report else []
         for report in pending_reports:
-            items.append({'kind': 'report_approve', 'target': 'report',
-                          'title': console_copy.INBOX_REPORT_TITLE.format(ref=report.ref),
-                          'hint': console_copy.INBOX_REPORT_HINT, 'ref': report.ref})
+            items.append({"kind": "report_approve", "target": "report",
+                          "title": console_copy.INBOX_REPORT_TITLE.format(ref=report.ref),
+                          "hint": console_copy.INBOX_REPORT_HINT, "ref": report.ref})
+        # 门记录没有 project_id，只能用「本项目的对象集合」过滤：
+        # 项目自身 + 它的数据集版本 + 它的报告。不过滤就会把别的项目的门混进来。
         object_ids = {project_id}
-        object_ids.update((row.ref for row in session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars()))
-        object_ids.update((row.ref for row in session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars()))
-        pending_gates = session.execute(sa_select(GateRecord).where(GateRecord.state.in_(('待复核', '复核通过', '待批准')), GateRecord.object_id.in_(object_ids))).scalars() if can_read_gate else []
+        object_ids.update(row.ref for row in session.execute(
+            sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
+        object_ids.update(row.ref for row in session.execute(
+            sa_select(Report).where(Report.project_id == project_id)).scalars())
+        pending_gates = session.execute(
+            sa_select(GateRecord).where(GateRecord.state.in_(("待复核", "复核通过", "待批准")),
+                                        GateRecord.object_id.in_(object_ids))).scalars() \
+            if can_read_gate else []
         for gate in pending_gates:
-            items.append({'kind': 'gate_action', 'target': 'quality', 'title': f'{gate.gate} 处于「{gate.state}」', 'hint': '质量门未放行前，下游环节不可用', 'ref': gate.ref})
-        return {'data': items, 'meta': {'count': len(items)}}
+            items.append({"kind": "gate_action", "target": "quality",
+                          "title": console_copy.INBOX_GATE_TITLE.format(gate=gate.gate,
+                                                                        state=gate.state),
+                          "hint": console_copy.INBOX_GATE_HINT, "ref": gate.ref})
+        return {"data": items, "meta": {"count": len(items)}}
 
     @app.post(f'/api/{API_VERSION}/intake')
     def intake_create(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1167,34 +1224,49 @@ def create_app() -> FastAPI:
         from ..rep.models import Report
         from ..run.models import RunTask
         from sqlalchemy import select as sa_select
+
         gov = GovernanceService(session)
-        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
-        datasets = list(session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
-        runs = list(session.execute(sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
-        reports = list(session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars())
+        require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                               trace_id=p.trace_id)
+
+        datasets = list(session.execute(
+            sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
+        runs = list(session.execute(
+            sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
+        reports = list(session.execute(
+            sa_select(Report).where(Report.project_id == project_id)).scalars())
+
         # 每条带 code：测试断言语义标识，不断言中文（文案改在 pmx.api.copy 里）
-        steps = []
+        steps: list[dict[str, Any]] = []
         if not datasets:
-            steps.append({'code': 'intake.import', 'action': console_copy.NEXT_IMPORT,
-                          'target': 'intake', 'why': '没有数据，什么都算不了'})
+            steps.append({"code": "intake.import", "action": console_copy.NEXT_IMPORT,
+                          "target": "intake",
+                          "why": "没有数据，什么都算不了"})
         unlocked = [row for row in datasets if not row.locked]
         if datasets and unlocked:
-            steps.append({'code': 'dataset.lock',
-                          'action': console_copy.NEXT_LOCK.format(count=len(unlocked)),
-                          'target': 'datasets', 'why': '没定稿的数据不能拿来算结果'})
+            steps.append({"code": "dataset.lock",
+                          "action": console_copy.NEXT_LOCK.format(count=len(unlocked)),
+                          "target": "datasets",
+                          "why": "没定稿的数据不能拿来算结果"})
         if datasets and not runs:
-            steps.append({'code': 'run.first', 'action': console_copy.NEXT_FIRST_RUN,
-                          'target': 'intake', 'why': '还没算过，看不到图，也不知道结果对不对'})
-        pending = [report for report in reports if report.state == '待审批']
+            steps.append({"code": "run.first", "action": console_copy.NEXT_FIRST_RUN,
+                          "target": "intake",
+                          "why": "还没算过，看不到图，也不知道结果对不对"})
+        pending = [report for report in reports if report.state == "待审批"]
         if pending:
-            steps.append({'code': 'report.approve',
-                          'action': console_copy.NEXT_APPROVE.format(count=len(pending)),
-                          'target': 'report', 'why': '报告没批准就不能归档'})
-        if not reports:
-            if runs:
-                steps.append({'code': 'report.generate', 'action': console_copy.NEXT_FIRST_REPORT,
-                              'target': 'report', 'why': '分析结果需要成文才能交付'})
-        return {'data': steps, 'meta': {'count': len(steps), 'state': {'datasets': len(datasets), 'locked': len(datasets) - len(unlocked), 'runs': len(runs), 'reports': len(reports)}}}
+            steps.append({"code": "report.approve",
+                          "action": console_copy.NEXT_APPROVE.format(count=len(pending)),
+                          "target": "report",
+                          "why": "报告没批准就不能归档"})
+        if not reports and runs:
+            steps.append({"code": "report.generate", "action": console_copy.NEXT_FIRST_REPORT,
+                          "target": "report",
+                          "why": "分析结果需要成文才能交付"})
+
+        return {"data": steps,
+                "meta": {"count": len(steps),
+                         "state": {"datasets": len(datasets), "locked": len(datasets) - len(unlocked),
+                                   "runs": len(runs), "reports": len(reports)}}}
 
     @app.get(f'/api/{API_VERSION}/console/team')
     def console_team(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
