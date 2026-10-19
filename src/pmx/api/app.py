@@ -18,7 +18,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from ..audit import AuditTrail, flush_pending, read_events, verify_chain
 from ..config import get_settings
@@ -29,6 +29,7 @@ from ..ai.gateway import AiGateway
 from ..ana.service import AnalysisService
 from ..dat.service import DatasetService
 from . import copy as console_copy
+from .metrics import HttpMetrics, route_template
 from ..errors import (AuthDenied, BusinessRule, EndpointNotRegistered, PlatformError,
                       RateLimited, Unauthenticated)
 from ..errors import AuthDenied as Unauthorized
@@ -100,10 +101,12 @@ def create_app() -> FastAPI:
     app = FastAPI(title="PMX Workbench API", version="0.1.0",
                   description="定量药理学工作台 · 应用服务层（十域分组，接口定义即平台契约）")
     limiter = RateLimiter()
+    metrics = HttpMetrics()
 
     @app.middleware("http")
     async def trace_and_rate(request: Request, call_next):
         request.state.trace_id = _trace_id(request)
+        started = time.perf_counter()
         try:
             limiter.check(f"{request.client.host if request.client else 'local'}:{request.url.path}")
         except PlatformError as exc:
@@ -112,6 +115,8 @@ def create_app() -> FastAPI:
                                 media_type="application/problem+json")
         response = await call_next(request)
         response.headers["X-Trace-Id"] = request.state.trace_id
+        metrics.observe(request.method, route_template(request), response.status_code,
+                        time.perf_counter() - started)
         return response
 
     @app.exception_handler(PlatformError)
@@ -1414,6 +1419,12 @@ def create_app() -> FastAPI:
         from sqlalchemy import text as sa_text
         session.execute(sa_text('SELECT 1'))
         return {'status': 'ready'}
+
+    @app.get('/metrics', include_in_schema=False)
+    def prometheus_metrics():
+        '''Prometheus 文本格式指标：抓走就能算错误率与平均耗时。'''
+        return PlainTextResponse(metrics.render(routes=len(app.routes)),
+                                 media_type='text/plain; version=0.0.4; charset=utf-8')
 
     _repo_dist = _Path(__file__).resolve().parents[3] / 'apps' / 'console' / 'dist'
     _in_package = _Path(__file__).resolve().parents[1] / '_console'
