@@ -65,17 +65,20 @@ export async function logout() {
   }
 }
 
-// 统一给所有请求带上令牌（令牌优先于 X-User-Id，服务端以令牌为准）
+// 统一给所有请求带上令牌；有令牌时**删掉** X-User-Id
+// （留着它等于告诉服务端「我也可以是 admin」，登录成 u-dm 也会被当成别人，P0-5）
 export function installFetchAuth() {
   if (window.__pmxFetchAuthInstalled) return;
   window.__pmxFetchAuthInstalled = true;
   const original = window.fetch.bind(window);
   window.fetch = (input, init = {}) => {
     const token = getToken();
-    if (!token) return original(input, init);
     const headers = new Headers(init.headers || {});
-    if (!headers.has("Authorization")) {
-      headers.set("Authorization", `Bearer ${token}`);
+    if (token) {
+      if (!headers.has("Authorization")) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      headers.delete("X-User-Id");
     }
     return original(input, { ...init, headers });
   };

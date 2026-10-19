@@ -113,10 +113,12 @@ export default function QualityView({ projectId }) {
                                 <td>{seal.meaning}</td>
                                 <td className="pmx-mono">{seal.signed_at?.replace("T", " ").slice(0, 19)}</td>
                                 <td className="pmx-mono">{seal.content_hash?.slice(0, 16)}…</td>
-                                <td>
-                                  {seal.revoked
-                                    ? <Tag type="red" size="sm">已撤销</Tag>
-                                    : <Tag type="green" size="sm">有效</Tag>}
+                                <td title={seal.invalid_reason || ""}>
+                                  {/* 只看 revoked 会把「签的是旧版本」显示成「有效」；
+                                      有效性以服务端按 entity_hash 重算的 valid 为准（P0-4） */}
+                                  {seal.valid
+                                    ? <Tag type="green" size="sm">有效</Tag>
+                                    : <Tag type="red" size="sm">{seal.validity || "未校验"}</Tag>}
                                 </td>
                               </tr>
                             ))}

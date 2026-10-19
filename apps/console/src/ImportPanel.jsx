@@ -14,20 +14,30 @@ export default function ImportPanel({ projectId, onRegistered }) {
   const [busy, setBusy] = useState(false);
   const [fileName, setFileName] = useState("");
 
-  // 选文件：把内容读成 base64 交给上传接口，用户不用再粘贴文本
+  // 选文件：CSV 按文本读（保留原编码与中文），用户不用再粘贴文本
   const pickFile = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
     setFileName(file.name);
     setError(null);
-    const buffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-    let binary = "";
-    bytes.forEach((b) => { binary += String.fromCharCode(b); });
-    setCsv(binary);                        // 同时显示在下方文本框，用户能看到内容
+    // 用 file.text() 而不是 arrayBuffer→二进制字符串：后者会把 UTF-8 字节
+    // 摊成 Latin-1 字符，中文表头直接变乱码（P0-6）
+    setCsv(await file.text());
     if (!datasetCode || datasetCode === "DS-NEW-01") {
       setDatasetCode(file.name.replace(/\.[^.]+$/, "").toUpperCase().replace(/[^A-Z0-9\-]/g, "-").slice(0, 24));
     }
+  };
+
+  // 文本 → base64：先按 UTF-8 编成字节，再分块转，避免 btoa(unescape(encodeURIComponent(...)))
+  // 对非 ASCII 字节做二次编码（P0-6）
+  const toBase64 = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
   };
 
   const push = (text) => setSteps((prev) => [...prev, text]);
@@ -44,7 +54,7 @@ export default function ImportPanel({ projectId, onRegistered }) {
     setSteps([]);
     try {
       // 1) 上传导入
-      const base64 = btoa(unescape(encodeURIComponent(csv)));
+      const base64 = toBase64(csv);
       const imported = await call("/api/v1/ext/imports/upload", {
         method: "POST",
         headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },

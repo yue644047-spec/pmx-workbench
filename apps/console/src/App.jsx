@@ -156,12 +156,14 @@ export default function App() {
     if (!code) return;
     const name = window.prompt("项目名称（例如 某创新药 I 期）");
     if (!name) return;
+    // 负责人 = 当前登录的人。写死 admin 会让 u-dm 建的项目归到别人名下（P0-5）
+    const currentUser = getUserId() || DEV_USER;
     try {
       const res = await fetch("/api/v1/prj/projects", {
         method: "POST",
         headers: { "X-User-Id": DEV_USER, "Content-Type": "application/json" },
         body: JSON.stringify({ code, name, indication: "", region: "NMPA",
-                               data_class: "受控", owner_id: DEV_USER,
+                               data_class: "受控", owner_id: currentUser,
                                compliance_owner_id: "compliance.officer" }),
       });
       const body = await res.json();

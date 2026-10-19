@@ -627,10 +627,32 @@ def create_app() -> FastAPI:
         if gate:
             query = query.where(GateRecord.gate == gate)
         records = list(session.execute(query.order_by(GateRecord.gate, GateRecord.updated_at)).scalars())
+
+        from ..gov.quality import content_hash
+
         data = []
         for record in records:
             signatures = list(session.execute(sa_select(Signature).where(Signature.object_type == record.object_type, Signature.object_id == record.object_id, Signature.gate == record.gate) if hasattr(Signature, 'gate') else sa_select(Signature).where(Signature.object_type == record.object_type, Signature.object_id == record.object_id)).scalars())
-            data.append({'gate': record.gate, 'state': record.state, 'object': f'{record.object_type}:{record.object_id}@{record.object_version}', 'author': record.author, 'reviewer': record.reviewer, 'approver': record.approver, 'opinions': record.opinions, 'entity_hash': record.entity_hash, 'missing': record.missing, 'updated_at': record.updated_at.isoformat() if record.updated_at else '', 'released_at': record.released_at.isoformat() if record.released_at else '', 'signatures': [{'signer': s.signer_id, 'name': s.signer_name, 'meaning': s.meaning, 'signed_at': s.signed_at.isoformat() if s.signed_at else '', 'content_hash': s.content_hash, 'revoked': bool(s.revoked), 'reason': s.reason} for s in signatures]})
+            # 有效性必须重算，不能只看 revoked（P0-4）。
+            # 签署绑的是 {"gate","entity_hash","evidence"}；门记录内容一改，哈希就对不上，
+            # 此时界面若还显示「有效」，等于把「签的是旧版本」说成「现在仍然算数」。
+            expected = content_hash({'gate': record.gate, 'entity_hash': record.entity_hash,
+                                     'evidence': record.evidence})
+            seals = []
+            for s in signatures:
+                if s.revoked:
+                    validity, invalid_reason = '已撤销', '签署已被撤销'
+                elif s.content_hash != expected:
+                    validity = '内容已变更'
+                    invalid_reason = '门记录内容在签署后被修改，此签署绑定的是旧版本'
+                else:
+                    validity, invalid_reason = '有效', ''
+                seals.append({'signer': s.signer_id, 'name': s.signer_name, 'meaning': s.meaning,
+                              'signed_at': s.signed_at.isoformat() if s.signed_at else '',
+                              'content_hash': s.content_hash, 'revoked': bool(s.revoked),
+                              'reason': s.reason, 'valid': validity == '有效',
+                              'validity': validity, 'invalid_reason': invalid_reason})
+            data.append({'gate': record.gate, 'state': record.state, 'object': f'{record.object_type}:{record.object_id}@{record.object_version}', 'author': record.author, 'reviewer': record.reviewer, 'approver': record.approver, 'opinions': record.opinions, 'entity_hash': record.entity_hash, 'missing': record.missing, 'updated_at': record.updated_at.isoformat() if record.updated_at else '', 'released_at': record.released_at.isoformat() if record.released_at else '', 'signatures': seals})
             continue
         return {'data': data, 'meta': {'count': len(data), 'gate_filter': gate}}
 
@@ -683,7 +705,7 @@ def create_app() -> FastAPI:
         gov.check(user_id=p.user_id, capability='dat.dataset.read', project_id=project_id, trace_id=p.trace_id)
         require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
         rows = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id).order_by(DatasetVersion.dataset_code, DatasetVersion.version)).scalars()
-        return {'data': [{'dataset': row.ref, 'code': row.dataset_code, 'version': row.version, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by, 'object_key': '', 'sha256': '', 'mapping_version': ''} for row in rows if row.source_object_key if row.source_sha256 if row.mapping_version]}
+        return {'data': [{'dataset': row.ref, 'code': row.dataset_code, 'version': row.version, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by, 'object_key': '', 'sha256': '', 'mapping_version': ''} for row in rows if row.source_object_key and row.source_sha256 and row.mapping_version]}
 
     @app.post(f'/api/{API_VERSION}/ext/imports/upload', status_code=201)
     def upload_import(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
