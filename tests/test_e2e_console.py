@@ -106,9 +106,19 @@ def browser():
 
 
 def _login(page, url: str) -> list[str]:
+    """登录并收集**应用自身**的错误。
+
+    只收同源请求失败与 JS 报错：Carbon 的字体从 IBM CDN 取，
+    外网一慢就会报一堆 net::ERR_CONNECTION_TIMED_OUT，那是环境问题，
+    不该把门禁刷红（也不该被忽略——所以单独按来源过滤，而不是一律不记）。
+    """
     errors: list[str] = []
     page.on("console", lambda message: errors.append(message.text)
-            if message.type == "error" else None)
+            if message.type == "error" and not message.text.startswith("Failed to load resource")
+            else None)
+    page.on("requestfailed", lambda request: errors.append(
+        f"{request.method} {request.url} {request.failure}")
+        if request.url.startswith(url) else None)
     page.goto(url + "/", wait_until="networkidle", timeout=60000)
     page.wait_for_timeout(800)
     if "先告诉我你是谁" in page.inner_text("body"):
@@ -150,13 +160,40 @@ def _create_project(page, code: str) -> None:
 
 
 def test_没有项目时给出下一步而不是无限转圈(served_app, browser):
-    """没有项目时，需要项目的屏必须说清「先选项目」，不能一直显示"读取中"。"""
+    """没有项目时，需要项目的屏必须说清「先选项目」，不能一直显示"读取中"。
+
+    必须排在所有建项目的用例之前：它们共用一个临时库。
+    """
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)
     page.locator('[data-testid="tree-datasets"]').click()
     page.wait_for_timeout(1500)
     assert page.locator('[data-testid="project-required"]').count() == 1
     assert "先选一个项目" in page.inner_text("body")
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
+def test_导入映射页能取到候选(served_app, browser):
+    """真实数据列名不会刚好叫 TIME/CONC：映射屏要给出候选与依据，缺候选的标明需人工指定。
+
+    完整链路（起草 → 复核 → 生效 → 预览）由 tests/test_mapping_api.py 覆盖；
+    这里只验屏幕能用、候选真的来自后端，不重复造一遍状态机。
+    """
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-MAP")
+    page.locator('[data-testid="tree-mapping"]').click()
+    page.wait_for_timeout(1500)
+    page.locator('[data-testid="mapping-suggest"]').click()
+    page.wait_for_timeout(1500)
+    assert page.locator('[data-testid="mapping-rules"]').count() == 1, "没有出现映射规则表"
+    body = page.inner_text('[data-testid="mapping-rules"]')
+    assert "给药途径" in body, "样本里的列没有被识别出来"
+    assert "依据" in body
+    # 候选命中的列要真的带出目标变量；没命中的列必须说明需人工指定，而不是瞎填一个
+    assert "EXROUTE" in body
+    assert "未命中目录" in body
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
 

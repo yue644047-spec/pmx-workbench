@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -143,7 +144,27 @@ def chain_hash(prev_hash: str, payload_hash: str) -> str:
 
 
 class AuditTrail:
-    """审计写入与校验。调用方必须与业务变更共用同一个 Session（同事务）。"""
+    """审计写入与校验。调用方必须与业务变更共用同一个 Session（同事务）。
+
+    并发取号（2026-10-19 实测踩到）：`seq` 由「读最后一条 + 1」得出。
+    两个请求同时读到同一个号、先后提交，第二条撞 `UNIQUE(seq)` 直接 500。
+    关键是**号在提交前就分配了**，只在 flush 外面加锁根本不够——
+    锁必须一直持有到事务结束，提交顺序才不会和序号错位。
+
+    两条通道各自串行：
+
+    - 单进程（DEV 的 SQLite，也是当前部署形态）：`_WRITE_LOCK` 在 `record()` 里取，
+      由 Session 的 `after_commit` / `after_rollback` 释放；
+    - PostgreSQL：`pg_advisory_xact_lock`，事务级，天然到提交为止，多实例也成立。
+
+    仍未覆盖：多进程 + SQLite 的部署。那种组合不该存在（生产强制 PostgreSQL，
+    见 `pmx.db.make_engine` 的环境护栏），所以不额外做跨进程文件锁。
+    """
+
+    #: PostgreSQL 咨询锁的键名（同一把锁串行化所有审计写入）
+    _PG_LOCK_KEY = "pmx.audit.chain"
+    #: 进程内锁：DEV（SQLite）下把「读号 → 插入 → 提交」串起来
+    _WRITE_LOCK = threading.RLock()
 
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -181,6 +202,7 @@ class AuditTrail:
                before: Any = None, after: Any = None, trace_id: str = "") -> AuditEvent:
         if action not in ACTIONS:
             raise ValueError(f"未知审计动作类型：{action}")
+        self._serialize_writers()
         last = self._last()
         seq = (last.seq + 1) if last else 1
         prev = last.chain_hash if last else GENESIS
@@ -199,6 +221,30 @@ class AuditTrail:
         self.session.flush()
         return ev
 
+    def _serialize_writers(self) -> None:
+        """取号前串行化写者，一直持有到事务结束。
+
+        - PostgreSQL：事务级咨询锁，提交时自动释放，多实例也成立；
+        - 其他（DEV 的 SQLite）：进程内锁，由 session 的 after_commit /
+          after_rollback 释放（见下方事件监听）。**不能只锁到 flush**——
+          号在提交前就分配好了，锁早放一秒，两个事务的提交顺序就可能和序号错位。
+        """
+        if self.session.get_bind().dialect.name == "postgresql":
+            self.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                                 {"key": self._PG_LOCK_KEY})
+            return
+        if not self.session.info.get("pmx_audit_locked"):
+            self._WRITE_LOCK.acquire()
+            self.session.info["pmx_audit_locked"] = True
+
+
+@event.listens_for(Session, "after_commit")
+@event.listens_for(Session, "after_rollback")
+def _release_audit_lock(session: Session) -> None:
+    """事务收尾时释放审计写锁（失败也要放，否则一次异常就把整个进程卡死）。"""
+    if session.info.pop("pmx_audit_locked", False):
+        AuditTrail._WRITE_LOCK.release()
+
 
 def verify_chain(session: Session) -> tuple[bool, int | None]:
     """周期性完整性校验：返回 (是否完整, 首个断链的 seq)。"""
@@ -213,17 +259,25 @@ def verify_chain(session: Session) -> tuple[bool, int | None]:
 
 
 def _day_bound(value: str, *, end: bool) -> str:
-    """把日期补成当天 00:00 / 23:59:59.999999（UTC）。
+    """把「日期」补成当天的 UTC 边界。
 
-    为什么按字符串比而不是按 datetime 比：`occurred_at` 在不同数据库上
-    时区往返表示不一致（SQLite 会丢 +00:00），按它比较会得出「查不到今天的记录」。
-    `occurred_at_iso` 是我们自己写下的规范化 UTC 字符串，字典序即时间序。
+    两条口径，都是被真实问题逼出来的：
+
+    1. **按字符串比而不是按 datetime 比**：`occurred_at` 在不同数据库上时区往返
+       表示不一致（SQLite 会丢 +00:00），按它比较会得出「查不到今天的记录」。
+       `occurred_at_iso` 是我们自己写下的规范化 UTC 字符串，字典序即时间序。
+    2. **日期按服务器本地时区解释**：界面上的日期选择器给的是本地日期，
+       直接当 UTC 用会整体错 8 小时——凌晨写的记录会被判成「昨天」。
     """
     text = value.strip()
     if not text:
         raise ValueError("时间边界不能为空")
-    if len(text) == 10:                       # YYYY-MM-DD
-        return f"{text}T23:59:59.999999+00:00" if end else f"{text}T00:00:00+00:00"
+    if len(text) == 10:                       # YYYY-MM-DD：按本地日解释
+        local_zone = datetime.now().astimezone().tzinfo
+        day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=local_zone)
+        if end:
+            day = day.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return day.astimezone(timezone.utc).isoformat()
     return text
 
 

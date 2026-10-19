@@ -831,6 +831,132 @@ def create_app() -> FastAPI:
         rows = session.execute(sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id).order_by(DatasetVersion.dataset_code, DatasetVersion.version)).scalars()
         return {'data': [{'dataset': row.ref, 'code': row.dataset_code, 'version': row.version, 'layer': row.layer, 'locked': row.locked, 'created_by': row.created_by, 'object_key': '', 'sha256': '', 'mapping_version': ''} for row in rows if row.source_object_key and row.source_sha256 and row.mapping_version]}
 
+    # ---------------- 导入映射向导 /api/v1/ext/mapping ----------------
+
+    # 状态机在领域层是英文常量；界面要中文。翻译放在接口层这一处，
+    # 免得到时候前端各写各的对照表，两边慢慢对不上。
+    _MAPPING_STATUS_TEXT = {'draft': '草稿', 'reviewed': '已复核', 'effective': '生效'}
+
+    def _mapping_status(status: str) -> str:
+        return _MAPPING_STATUS_TEXT.get(status, status)
+
+
+    @app.get(f'/api/{API_VERSION}/ext/mapping/catalog')
+    def mapping_catalog(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''目标变量目录与受控术语集：界面要靠它做下拉，不能把变量名写死在前端。'''
+        from ..ext.mapping import CONTROLLED_TERM_REQUIRED, VARIABLE_CATALOG, term_sets
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.write', trace_id=p.trace_id)
+        return {'data': {'variables': [{'name': name, 'label': meta.get('label', ''),
+                                        'requires_terms': name in CONTROLLED_TERM_REQUIRED}
+                                       for name, meta in VARIABLE_CATALOG.items()],
+                         'term_sets': term_sets()}}
+
+    @app.get(f'/api/{API_VERSION}/ext/mapping/candidates')
+    def mapping_candidates(columns: str=Query(...), target_standard: str=Query(default='SDTM'),
+                           session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''按源列名给候选映射与依据（columns 用逗号分隔）。
+
+        真实数据的列名不会刚好叫 TIME/CONC，没有这一步就只能用演示数据。
+        '''
+        from ..ext.mapping import MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.write', trace_id=p.trace_id)
+        names = [item.strip() for item in columns.split(',') if item.strip()]
+        if not names:
+            raise BusinessRule('columns 不能为空')
+        try:
+            suggestions = MappingService.suggest_candidates(names, target_standard)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': suggestions, 'meta': {'target_standard': target_standard,
+                                              'count': len(suggestions)}}
+
+    @app.get(f'/api/{API_VERSION}/ext/mapping/rulesets')
+    def mapping_rulesets(project_id: str=Query(...), target_standard: str=Query(default='SDTM'),
+                         session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''列出该项目的映射版本，并指出当前生效的是哪一版。'''
+        from sqlalchemy import select as sa_select
+        from ..ext.mapping import MappingRuleSet, MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.write', trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        service = MappingService(session)
+        rows = list(session.execute(
+            sa_select(MappingRuleSet).where(MappingRuleSet.project_id == project_id,
+                                            MappingRuleSet.target_standard == target_standard)
+            .order_by(MappingRuleSet.version.desc())).scalars())
+        effective = service.effective(project_id=project_id, target_standard=target_standard)
+        return {'data': [{'id': row.id, 'ref': row.ref, 'version': row.version,
+                          'status': row.status, 'author': row.author,
+                          'reviewer': row.reviewer, 'status_text': _mapping_status(row.status)} for row in rows],
+                'meta': {'effective': effective.ref if effective else '',
+                         'count': len(rows)}}
+
+    @app.post(f'/api/{API_VERSION}/ext/mapping/rulesets', status_code=201)
+    def mapping_draft(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''起草映射规则集。受控术语必须绑定；一源多目标必须逐条写 justification。'''
+        from ..ext.mapping import MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.write', trace_id=p.trace_id)
+        project_id = str(body.get('project_id', '')).strip()
+        if not project_id:
+            raise BusinessRule('需要 project_id')
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        try:
+            ruleset = MappingService(session).draft(
+                project_id=project_id,
+                target_standard=str(body.get('target_standard', 'SDTM')),
+                rules=body.get('rules', []),
+                author=p.user_id, trace_id=p.trace_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'id': ruleset.id, 'ref': ruleset.ref, 'version': ruleset.version,
+                         'status': ruleset.status, 'status_text': _mapping_status(ruleset.status)}}
+
+    @app.post(f'/api/{API_VERSION}/ext/mapping/rulesets/{{ruleset_id}}/review')
+    def mapping_review(ruleset_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''复核：编制人不得复核自己起草的规则（四眼）。'''
+        from ..ext.mapping import MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.review', trace_id=p.trace_id)
+        try:
+            ruleset = MappingService(session).review(ruleset_id=ruleset_id, reviewer=p.user_id,
+                                                     trace_id=p.trace_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'id': ruleset.id, 'ref': ruleset.ref, 'status': ruleset.status, 'status_text': _mapping_status(ruleset.status)}}
+
+    @app.post(f'/api/{API_VERSION}/ext/mapping/rulesets/{{ruleset_id}}/publish')
+    def mapping_publish(ruleset_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生效：未经复核一律拒绝（验收②）。'''
+        from ..ext.mapping import MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.publish', trace_id=p.trace_id)
+        try:
+            ruleset = MappingService(session).publish(ruleset_id=ruleset_id, actor=p.user_id,
+                                                      trace_id=p.trace_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'id': ruleset.id, 'ref': ruleset.ref, 'status': ruleset.status, 'status_text': _mapping_status(ruleset.status)}}
+
+    @app.post(f'/api/{API_VERSION}/ext/mapping/rulesets/{{ruleset_id}}/preview')
+    def mapping_preview(ruleset_id: str, body: dict, session=Depends(session_dep),
+                        p: Principal=Depends(principal)):
+        '''拿几行真实数据试映射：返回目标形状、未映射列与受控术语违规。'''
+        from ..ext.mapping import MappingService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.mapping.write', trace_id=p.trace_id)
+        rows = body.get('rows', [])
+        if not isinstance(rows, list) or not rows:
+            raise BusinessRule('需要至少一行数据做预览')
+        try:
+            outcome = MappingService(session).preview(ruleset_id=ruleset_id, rows=rows,
+                                                      limit=int(body.get('limit', 5)))
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': outcome}
+
     @app.post(f'/api/{API_VERSION}/ext/imports/upload', status_code=201)
     def upload_import(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         '''浏览器上传入口：base64 内容 → 落盘 → 走既有导入服务。
@@ -1240,7 +1366,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

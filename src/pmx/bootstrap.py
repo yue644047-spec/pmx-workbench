@@ -55,6 +55,14 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("ext.scan.review", "数据管理员"),
     ("ext.ner.extract", "系统管理员"),
     ("ext.ner.extract", "建模科学家"),
+    # 导入映射（EXT-04）：起草 → 复核 → 生效，三道各一个能力位，
+    # 这样「谁能改映射」和「谁能让它生效」可以分给不同的人，四眼才落得下来
+    ("ext.mapping.write", "系统管理员"),
+    ("ext.mapping.write", "数据管理员"),
+    ("ext.mapping.review", "系统管理员"),
+    ("ext.mapping.review", "审阅人"),
+    ("ext.mapping.publish", "系统管理员"),
+    ("ext.mapping.publish", "数据管理员"),
     ("mod.model.write", "系统管理员"),
     ("mod.model.write", "建模科学家"),
     ("mod.model.review", "系统管理员"),

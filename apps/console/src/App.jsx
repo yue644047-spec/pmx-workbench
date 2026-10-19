@@ -20,6 +20,7 @@ import DatasetView from "./DatasetView.jsx";
 import NlmeView from "./NlmeView.jsx";
 import QualityView from "./QualityView.jsx";
 import AuditView from "./AuditView.jsx";
+import MappingView from "./MappingView.jsx";
 import EngineView from "./EngineView.jsx";
 import ReportView from "./ReportView.jsx";
 import ReproduceView from "./ReproduceView.jsx";
@@ -280,6 +281,7 @@ export default function App() {
       )}
 
       {overview?.project && tab === "datasets" && <DatasetView projectId={overview.project} />}
+      {overview?.project && tab === "mapping" && <MappingView projectId={overview.project} />}
       {overview?.project && tab === "nlme" && <NlmeView projectId={overview.project} />}
       {overview?.project && tab === "quality" && <QualityView projectId={overview.project} />}
       {tab === "audit" && <AuditView />}
