@@ -1,21 +1,22 @@
 # -*- coding: utf-8 -*-
-"""申报包打包（REG-03 的最小闭环）：define.xml + 数据集 CSV + 说明。
+"""申报包打包（REG-03 的最小闭环）：define.xml + 数据集 XPT + 说明。
 
-格式选择与代价（写清楚，免得被当成完整递交包）：
+传输格式用 **SAS Transport v5（XPT）**：CDISC 递交要求的就是它。
+写出器是本平台自研（`src/pmx/dat/xpt.py`），已做「写入 → 读回」自洽验证，
+但**尚未在 SAS/NONMEM 真机上验证互操作性**——这条限制写在包内 README 第一屏，
+不能因为换成了 XPT 就当成「已可递交」。
 
-- 数据集用 **CSV**，不是 XPT。CDISC 递交要求 XPT（SAS Transport v5），
-  本项目只有 XPT 读取与格式校验、没有写出；这里用 CSV 是为了让内部评审
-  能直接打开看内容，**不能当成监管可接受的传输格式**。
-- 包内 README.txt 会把这条限制写在最前面，避免包流出后没人记得。
+仍未覆盖：只有 ADPC 一个域（无 ADSL/ADTTE/ADLB/SEND）；
+Define-XML 未含 codelist、ValueListDef、MethodDef 与 Leaf 引用。
 """
 
 from __future__ import annotations
 
-import csv
 import io
 import zipfile
 from typing import Sequence
 
+from ..dat.xpt import XptColumn, write_xpt
 from .adam import AdamDataset
 from .define import build_define_xml
 
@@ -23,15 +24,16 @@ README = """PMX Workbench 数据包（内部评审用，不是监管递交包）
 
 包含内容
 - define.xml        数据集的元数据（Define-XML 2.1，仅核心项）
-- datasets/*.csv    数据集内容（UTF-8，逗号分隔）
+- datasets/*.xpt    数据集内容（SAS Transport v5）
 
 已知限制（必须读）
-1. 数据集是 CSV，不是 XPT。CDISC 递交要求 SAS Transport v5（XPT），
-   本项目只有 XPT 的读取与格式校验，尚无写出能力。
+1. XPT 为本平台自研写出；写入→读回的自洽性已验证，
+   **尚未在 SAS / NONMEM 真机上验证互操作性**，因此不能声称「可直接递交」。
 2. 只有分析域（ADPC）的核心变量，没有 ADSL/ADTTE，也没有 SEND。
 3. Define-XML 未含 codelist（受控术语）、ValueListDef、MethodDef 与 Leaf 引用。
+4. 包内不附 CSV；需要直接查看内容时，用平台的预览/导出功能。
 
-在补齐以上三项之前，本包只能用于内部评审与流程演练。
+在补齐以上限制之前，本包只能用于内部评审与流程演练。
 """
 
 
@@ -47,26 +49,20 @@ def build_package(datasets: Sequence[AdamDataset], *, study_id: str,
         archive.writestr("README.txt", README)
         archive.writestr("define.xml", define_xml)
         for dataset in datasets:
-            archive.writestr(f"datasets/{dataset.name.lower()}.csv",
-                             _to_csv(dataset))
+            archive.writestr(f"datasets/{dataset.name.lower()}.xpt",
+                             _to_xpt(dataset))
     return buffer.getvalue()
 
 
-def _to_csv(dataset: AdamDataset) -> str:
-    """按变量顺序写 CSV；缺失值写空串，不写 None。"""
-    stream = io.StringIO()
-    writer = csv.DictWriter(stream, fieldnames=dataset.columns, extrasaction="ignore",
-                            lineterminator="\n")
-    writer.writeheader()
-    for row in dataset.rows:
-        writer.writerow({key: _cell(row.get(key)) for key in dataset.columns})
-    return stream.getvalue()
-
-
-def _cell(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float):
-        # 避免 6.4 变成 6.4000000000000004 之类的浮点尾巴
-        return f"{value:g}"
-    return str(value)
+def _to_xpt(dataset: AdamDataset) -> bytes:
+    """按 ADaM 变量声明映射 XPT 列：文本用声明长度，数值统一 8 字节。"""
+    columns: list[XptColumn] = []
+    for variable in dataset.variables:
+        if variable.data_type == "text":
+            length = int(variable.length) if (variable.length or "").isdigit() else 40
+            columns.append(XptColumn(name=variable.name, type="char", length=length,
+                                     label=variable.label))
+        else:
+            columns.append(XptColumn(name=variable.name, type="num", length=8,
+                                     label=variable.label))
+    return write_xpt(dataset_name=dataset.name.upper(), columns=columns, rows=dataset.rows)

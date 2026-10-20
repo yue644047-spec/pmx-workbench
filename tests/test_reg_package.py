@@ -5,7 +5,7 @@
 - ADPC 的必需变量齐全，值映射正确；
 - Define-XML 能解析、命名空间正确，且**变量集合与数据集列一一对应**
   （元数据与数据不一致是申报里最常见也最致命的错）；
-- 包内文件齐全，CSV 列顺序与 define 的 ItemRef 顺序一致。
+- 包内文件齐全，XPT 列顺序与 define 的 ItemRef 顺序一致，数值往返一致。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from pmx.dat.xpt import read_xpt
 from pmx.reg.adam import AdamError, build_adpc
 from pmx.reg.define import DEF_NS, ODM_NS, build_define_xml
 from pmx.reg.package import build_package
@@ -96,29 +97,39 @@ def test_没有数据集时拒绝生成():
 
 # ---------------- 包 ----------------
 
-def test_包内文件齐全且CSV列顺序与define一致():
+def test_包内文件齐全且XPT列顺序与define一致():
     dataset = build_adpc(ROWS, study_id="PMX-001")
     payload = build_package([dataset], study_id="PMX-001")
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         names = set(archive.namelist())
-        assert {"README.txt", "define.xml", "datasets/adpc.csv"} <= names
-        assert "XPT" in archive.read("README.txt").decode("utf-8")   # 限制必须写在包里
-        csv_text = archive.read("datasets/adpc.csv").decode("utf-8")
+        assert {"README.txt", "define.xml", "datasets/adpc.xpt"} <= names
+        readme = archive.read("README.txt").decode("utf-8")
+        assert "XPT" in readme and "互操作性" in readme   # 未验证的限制必须写在包里
+        xpt_blob = archive.read("datasets/adpc.xpt")
         define_text = archive.read("define.xml").decode("utf-8")
 
-    header = csv_text.splitlines()[0].split(",")
-    assert header == dataset.columns
+    columns, rows = read_xpt(xpt_blob)
+    assert [column.name for column in columns] == dataset.columns
+    assert len(rows) == len(ROWS)
+    assert rows[0]["USUBJID"] == "S1" and rows[0]["NFRLT"] == pytest.approx(0.0)
+    assert rows[1]["NFRLT"] == pytest.approx(0.5)
+    assert rows[1]["AVAL"] == pytest.approx(8.2)
+    assert rows[0]["PARAMCD"] == "CONC" and rows[0]["PARAMN"] == 1
+
     root = ET.fromstring(define_text)
     refs = [ref.attrib["ItemOID"].rsplit(".", 1)[-1]
             for ref in root.find(f".//{ODM}ItemGroupDef").findall(f"{ODM}ItemRef")]
-    assert refs == header
-    assert len(csv_text.strip().splitlines()) == len(ROWS) + 1
+    assert refs == [column.name for column in columns]
 
 
-def test_包不写浮点尾巴():
-    dataset = build_adpc([{"USUBJID": "S1", "TIME": 6.4, "CONC": 6.4}], study_id="X")
+def test_XPT数值往返一致且缺失值不写成零():
+    dataset = build_adpc([{"USUBJID": "S1", "TIME": 6.4, "CONC": 6.4},
+                          {"USUBJID": "S1", "TIME": 1, "CONC": 1.0}], study_id="X")
     payload = build_package([dataset], study_id="X")
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        text = archive.read("datasets/adpc.csv").decode("utf-8")
-    assert "6.4000000000000004" not in text
-    assert "6.4" in text
+        _, rows = read_xpt(archive.read("datasets/adpc.xpt"))
+
+    target = next(row for row in rows if abs(row["NFRLT"] - 6.4) < 1e-9)
+    assert target["AVAL"] == pytest.approx(6.4, rel=1e-12)
+    # 没有 DOSE 的行必须读回缺失（None），不能被写成 0
+    assert all(row["ADOSE"] is None for row in rows)

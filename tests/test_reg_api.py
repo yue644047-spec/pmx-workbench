@@ -55,7 +55,7 @@ def test_申报包可解压且哈希一致(client):
     assert data["size"] == len(payload)
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         names = set(archive.namelist())
-    assert {"define.xml", "README.txt", "datasets/adpc.csv"} <= names
+    assert {"define.xml", "README.txt", "datasets/adpc.xpt"} <= names
 
 
 def test_没有申报权限的角色被拒(client):

@@ -5,9 +5,8 @@
 
 - 只做 **ADPC**（分析用浓度数据）一个域，变量取 ADaM IG 1.1 里该域的核心项；
 - 不做 ADSL/ADTTE/ADLB，也不做 SEND（非临床）；
-- 导出格式是 CSV，不是 XPT。**真实的 CDISC 递交需要 XPT（SAS Transport v5）**，
-  我们目前只有 XPT 的读取与格式校验，没有写出（见清单 P1-BE-09），
-  所以这个包在监管递交意义上还不完备，只能用于内部评审与占位。
+- 打包时以 **XPT（SAS Transport v5）** 写出；写出器自研，写入→读回已验证，
+  但 SAS/NONMEM 真机互操作性尚未验证（见 package.py 与清单 REG 边界）。
 
 变量口径（每条都能对到 ADaM IG）：
 
