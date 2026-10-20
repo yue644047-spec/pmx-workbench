@@ -10,11 +10,33 @@
 
 from __future__ import annotations
 
+import math
+
 from pmx.api.app import API_VERSION
 
 BASE = f"/api/{API_VERSION}"
 ADMIN = {"X-User-Id": "admin"}
 STRUCTURE = {"compartments": "一室", "absorption": "静脉推注"}
+CL_TRUE, V, DOSE = 1.5, 10.0, 100.0
+TIMES = [0.25, 0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0]
+ETAS = [-0.3, -0.15, 0.0, 0.15, 0.3]
+
+
+def _subjects() -> list[dict]:
+    out = []
+    for eta in ETAS:
+        cl = CL_TRUE * math.exp(eta)
+        out.append({"times": TIMES,
+                    "obs": [(DOSE / V) * math.exp(-(cl / V) * t) for t in TIMES],
+                    "dose": DOSE})
+    return out
+
+
+def _nlme_body(project_id: str = "", model: str = "") -> dict:
+    return {"subjects": _subjects(),
+            "config": {"v": V, "dose": DOSE, "route": "iv", "sigma_prop": 0.01,
+                       "omega_cl": 0.2, "lower": 0.3, "upper": 8.0},
+            "project_id": project_id, "model": model}
 
 
 def _project(client, code: str = "P-CMP") -> str:
@@ -199,3 +221,63 @@ def test_拟合结果需要写权限且可查询(client):
         "project_id": project_id, "model": model, "ofv": 100.0,
         "n_params": 2, "n_obs": 10}).status_code
     assert denied == 403
+
+
+# ---------------- 拟合完成自动回写 ----------------
+
+def test_NLME拟合成功时自动登记拟合结果(client):
+    project_id = _project(client, "P-AUTO-1")
+    model = _model(client, project_id, "M1", {"CL": 1.5, "V": 10.0})
+
+    response = client.post(f"{BASE}/ana/nlme/fit", headers=ADMIN,
+                           json=_nlme_body(project_id, model))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["fit_recorded"] is True and data["fit_id"]
+    assert abs(data["cl"] - CL_TRUE) / CL_TRUE < 0.02
+
+    listing = client.get(f"{BASE}/mod/fits", headers=ADMIN,
+                         params={"project_id": project_id}).json()["data"]
+    assert len(listing) == 1
+    fit = listing[0]
+    assert fit["model"] == "M1@1"
+    assert fit["method"] == "FO" and fit["converged"] is True
+    assert fit["n_params"] == 1                      # 当前内核只估 CL
+    assert fit["n_obs"] == len(TIMES) * len(ETAS)    # 观测行数按实际传入统计
+    assert fit["engine_ref"] == "nlme@1.0.0"
+    # 自动登记的数据集来自请求，而不是模型绑定（模型没绑数据集）
+    assert fit["dataset"] == "@1"
+
+
+def test_不关联模型时只算不登记(client):
+    project_id = _project(client, "P-AUTO-2")
+    response = client.post(f"{BASE}/ana/nlme/fit", headers=ADMIN,
+                           json=_nlme_body(project_id, ""))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert "fit_recorded" not in data
+    listing = client.get(f"{BASE}/mod/fits", headers=ADMIN,
+                         params={"project_id": project_id}).json()
+    assert listing["meta"]["count"] == 0
+
+
+def test_带模型但不给项目直接拒绝(client):
+    response = client.post(f"{BASE}/ana/nlme/fit", headers=ADMIN,
+                           json=_nlme_body("", "M1@1"))
+    assert response.status_code == 409
+    assert "project_id" in response.json()["detail"]
+
+
+def test_登记失败不吞掉拟合结果(client):
+    project_id = _project(client, "P-AUTO-3")
+    other = _project(client, "P-AUTO-4")
+    outsider = _model(client, other, "MX", {"CL": 1.5})
+
+    response = client.post(f"{BASE}/ana/nlme/fit", headers=ADMIN,
+                           json=_nlme_body(project_id, outsider))
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["fit_recorded"] is False
+    assert "不属于该项目" in data["fit_error"]
+    # 结果仍然可用，不能因为登记失败把拟合结果丢掉
+    assert abs(data["cl"] - CL_TRUE) / CL_TRUE < 0.02

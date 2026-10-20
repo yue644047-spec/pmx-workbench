@@ -34,6 +34,7 @@ class FitResultService:
                n_obs: int, actor: str, method: str = "FO", engine_ref: str = "",
                converged: bool = True, experimental: bool = False,
                source_task_id: str = "", note: str = "",
+               dataset_code: str | None = None, dataset_version: int | None = None,
                trace_id: str = "") -> FitResult:
         definition = self._model(project_id=project_id, model=model)
         method = str(method or "").strip().upper()
@@ -58,8 +59,10 @@ class FitResultService:
 
         fit = FitResult(
             project_id=project_id, model_id=definition.id, model_ref=definition.ref,
-            dataset_code=definition.dataset_code,
-            dataset_version=definition.dataset_version,
+            # 实际拟合用的数据集优先于模型绑定的数据集：可比性看的是「这次跑的是哪份数据」
+            dataset_code=(definition.dataset_code if dataset_code is None else dataset_code),
+            dataset_version=(definition.dataset_version if dataset_version is None
+                             else int(dataset_version)),
             engine_ref=engine_ref, method=method, ofv=value, n_params=params,
             n_obs=obs, converged=bool(converged), experimental=bool(experimental),
             source_task_id=source_task_id, note=note, created_by=actor)

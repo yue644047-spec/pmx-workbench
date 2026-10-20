@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { authHeaders } from "./api.js";
 import {
   Button,
@@ -20,9 +20,22 @@ export default function NlmeView({ projectId }) {
   const [omega, setOmega] = useState(0.2);
   const [sigma, setSigma] = useState(0.1);
   const [laplace, setLaplace] = useState(false);
+  const [models, setModels] = useState([]);
+  const [modelId, setModelId] = useState("");
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  // 可选：把这次拟合挂到某个模型上。挂上之后拟合结果会自动登记，
+  // 模型比较屏不必再手工录 OFV。没有模型读权限时安静地不显示。
+  useEffect(() => {
+    if (!projectId) return;
+    fetch(`/api/v1/mod/models?project_id=${encodeURIComponent(projectId)}`,
+          { headers: authHeaders() })
+      .then((res) => (res.ok ? res.json() : { data: [] }))
+      .then((body) => setModels(body.data || []))
+      .catch(() => setModels([]));
+  }, [projectId]);
 
   const run = async () => {
     setBusy(true);
@@ -58,6 +71,11 @@ export default function NlmeView({ projectId }) {
         body: JSON.stringify({
           subjects,
           laplace,
+          // 带上模型上下文：服务端会把本次 OFV 自动登记成拟合结果
+          project_id: projectId,
+          model: modelId || "",
+          dataset_code: code,
+          dataset_version: Number(version || 1),
           config: { v: Number(v), dose: Number(dose), route: "iv",
                     sigma_prop: Number(sigma), sigma_add: 0, omega_cl: Number(omega),
                     lower: 0.1, upper: 20 },
@@ -80,6 +98,16 @@ export default function NlmeView({ projectId }) {
         <div className="pmx-form">
           <TextInput id="nlme-dataset" size="sm" labelText="数据集（代码@版本）"
                      value={dataset} onChange={(e) => setDataset(e.target.value)} />
+          {models.length > 0 && (
+            <Select id="nlme-model" size="sm" labelText="关联模型（可选，用于模型比较）"
+                    value={modelId} onChange={(e) => setModelId(e.target.value)}>
+              <SelectItem value="" text="不关联（只算不登记）" />
+              {models.map((item) => (
+                <SelectItem key={item.model_id} value={item.model_id}
+                            text={`${item.model}（${item.name || "—"}）`} />
+              ))}
+            </Select>
+          )}
           <NumberInput id="nlme-dose" size="sm" label="剂量" value={dose}
                        onChange={(_, { value }) => setDose(value)} min={1} />
           <NumberInput id="nlme-v" size="sm" label="分布容积 V (L)" value={v}
@@ -111,6 +139,14 @@ export default function NlmeView({ projectId }) {
       {result && (
         <section className="pmx-section">
           <h2>拟合结果</h2>
+          {result.fit_recorded && (
+            <InlineNotification kind="success" lowContrast title="已自动登记拟合结果"
+                                subtitle={`${result.fit_id || ""} 已写入拟合结果，可在「模型比较」中直接使用。`} />
+          )}
+          {result.fit_recorded === false && (
+            <InlineNotification kind="warning" lowContrast title="拟合结果未登记"
+                                subtitle={result.fit_error || "未知原因"} />
+          )}
           <dl className="pmx-stats">
             <div>
               <dt>CL (L/h)</dt>

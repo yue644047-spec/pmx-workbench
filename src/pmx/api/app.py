@@ -1390,6 +1390,8 @@ def create_app() -> FastAPI:
                 converged=bool(body.get('converged', True)),
                 experimental=bool(body.get('experimental', False)),
                 source_task_id=body.get('source_task_id', ''), note=body.get('note', ''),
+                dataset_code=body.get('dataset_code'),
+                dataset_version=body.get('dataset_version'),
                 trace_id=p.trace_id)
         except PlatformError as exc:
             raise BusinessRule(str(exc)) from exc
@@ -1448,12 +1450,22 @@ def create_app() -> FastAPI:
 
         默认 FO 口径（恢复性研究：偏差 +1.00%、RMSE 10.3%、±20% 内 96%）。
         FOCE 未经参考实现对照（偏差 +5.45%），**默认拒绝**，须显式 allow_experimental_foce。
-        注意：本端点不需要项目上下文（拟合的是传进来的数据），但需要 ana.nca.run 能力。
+
+        可选自动登记：请求带 `project_id` 与 `model`（ID 或 CODE@VERSION）时，
+        拟合成功后把 OFV/参数个数/观测数写入 mod_fit_result，供模型比较直接使用。
+        登记失败不会吞掉拟合结果——返回 `fit_recorded=false` 与原因。
         '''
 
-        from ..ana.nlme import NlmeConfig, fit_cl
+        from ..ana.nlme import KERNEL_ACTIVE, NlmeConfig, fit_cl
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        project_id = str(body.get('project_id', ''))
+        model_ref = str(body.get('model') or body.get('model_id') or '')
+        if model_ref:
+            if not project_id:
+                raise BusinessRule('自动登记拟合结果需要同时提供 project_id 与模型')
+            gov.check(user_id=p.user_id, capability='mod.model.write', project_id=project_id,
+                      trace_id=p.trace_id)
         try:
             config = NlmeConfig(**body.get('config', {}))
         except TypeError as exc:
@@ -1464,7 +1476,33 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         except ValueError as exc:
             raise BusinessRule(str(exc)) from exc
-        return {'data': {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes}}
+        data = {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes}
+        if model_ref:
+            from ..mod.fits import FitResultService
+            subjects = body.get('subjects', [])
+            n_obs = sum(len(item.get('obs') or item.get('times') or [])
+                        for item in subjects if isinstance(item, dict))
+            try:
+                fit = FitResultService(session).record(
+                    project_id=project_id, model=model_ref, ofv=result.ofv,
+                    n_params=1,     # 本版内核只估 CL 一个参数
+                    n_obs=n_obs, actor=p.user_id,
+                    method='FOCE' if body.get('laplace') else 'FO',
+                    engine_ref='nlme@1.0.0', converged=result.converged,
+                    experimental=result.experimental,
+                    source_task_id=str(body.get('task_id', '')),
+                    note=(f'由 /ana/nlme/fit 自动登记；内核 '
+                          f'{"可用" if KERNEL_ACTIVE else "不可用"}；个体数 {len(subjects)}'),
+                    dataset_code=body.get('dataset_code'),
+                    dataset_version=body.get('dataset_version'),
+                    trace_id=p.trace_id)
+                data['fit_id'] = fit.id
+                data['fit_recorded'] = True
+            except PlatformError as exc:
+                # 拟合已经跑完：登记失败只标注，不把结果丢掉
+                data['fit_recorded'] = False
+                data['fit_error'] = str(exc)
+        return {'data': data}
 
     @app.post(f'/api/{API_VERSION}/ana/nlme/diagnostics')
     def nlme_diagnostics(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
