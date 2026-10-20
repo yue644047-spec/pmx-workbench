@@ -387,6 +387,26 @@ def test_报告屏能起草模板并看到版本(served_app, browser):
     page.close()
 
 
+def test_通知中心能看到通道状态与空态(served_app, browser):
+    """通知屏要如实说明「通道没配」，而不是列一张假送达的表。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-NTF")
+    page.locator(".pmx-ws__node", has_text="P-E2E-NTF 冒烟项目").first.click()
+    page.wait_for_timeout(1500)
+    page.locator('[data-testid="tree-notifications"]').click()
+    page.wait_for_timeout(2000)
+
+    assert page.locator('[data-testid="notification-center"]').count() == 1, "通知屏没渲染"
+    summary = page.inner_text('[data-testid="notification-summary"]')
+    assert "排队超时" in summary and "投递失败" in summary
+    assert "外部通知通道未配置" in page.inner_text("body")
+    assert "还没有通知" in page.inner_text("body")
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "notifications.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def _seed_parameter_estimate() -> None:
     """塞一条「已验证引擎支撑」的参数估计，供参数库屏与初值确认流程用。"""
     from sqlalchemy import create_engine, select

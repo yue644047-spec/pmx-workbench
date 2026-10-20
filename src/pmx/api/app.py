@@ -1085,6 +1085,75 @@ def create_app() -> FastAPI:
         gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id, trace_id=p.trace_id)
         return {'data': Scheduler(session).dispatch_order()}
 
+    @app.get(f'/api/{API_VERSION}/run/notifications')
+    def list_notifications(project_id: str=Query(...), limit: int=Query(default=100),
+                           session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''通知中心：站内通知（排队超时）与外部投递记录合并成一条时间线。
+
+        这两类记录以前只躺在库里：排队超时没人提醒、投递失败没人重投。
+        这里只做聚合与展示，**不伪造「已送达」**——通道没配就是没配。
+        '''
+        from ..run.models import RunTask
+        from ..run.observability import NotificationRecord
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                               trace_id=p.trace_id)
+        items: list[dict[str, Any]] = []
+        for note in Scheduler(session).notifications(project_id=project_id):
+            items.append({'source': 'queue_timeout', 'record_id': '', 'task_id': note.task_id,
+                          'recipient': note.recipient, 'kind': note.kind,
+                          'message': note.message,
+                          'created_at': note.created_at.isoformat(),
+                          'status': '站内已记录', 'error': ''})
+        rows = session.execute(
+            select(NotificationRecord, RunTask)
+            .join(RunTask, RunTask.id == NotificationRecord.task_id)
+            .where(RunTask.project_id == project_id)).all()
+        for record, task in rows:
+            items.append({'source': 'delivery', 'record_id': record.id,
+                          'task_id': record.task_id, 'recipient': record.recipient,
+                          'kind': '投递', 'message': record.message,
+                          'created_at': record.created_at.isoformat(),
+                          'status': '已投递' if record.delivered else '投递失败',
+                          'error': record.error})
+        items.sort(key=lambda item: item['created_at'], reverse=True)
+        return {'data': items[:max(1, min(limit, 500))],
+                'meta': {'total': len(items),
+                         'queue_timeout': sum(1 for item in items
+                                              if item['source'] == 'queue_timeout'),
+                         'delivery_failures': sum(1 for item in items
+                                                  if item['source'] == 'delivery'
+                                                  and item['status'] == '投递失败'),
+                         'channel_configured': False}}
+
+    @app.post(f'/api/{API_VERSION}/run/notifications/{{record_id}}/retry')
+    def retry_notification(record_id: int, session=Depends(session_dep),
+                           p: Principal=Depends(principal)):
+        '''重投一条投递记录：走同一个 RunLogger.notify，失败照样留痕。
+
+        没有配置通道时不会假装成功——会新增一条投递失败记录并返回真实原因。
+        '''
+        from ..run.models import RunTask
+        from ..run.observability import NotificationRecord, RunLogger
+        record = session.get(NotificationRecord, record_id)
+        if record is None:
+            raise BusinessRule('通知记录不存在')
+        task = session.get(RunTask, record.task_id)
+        if task is None:
+            raise BusinessRule('通知关联的运行任务不存在')
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.schedule',
+                  project_id=task.project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=task.project_id,
+                               trace_id=p.trace_id)
+        retry = RunLogger(session, default_store()).notify(
+            task_id=record.task_id, recipient=record.recipient, message=record.message,
+            trace_id=p.trace_id)
+        return {'data': {'record_id': retry.id, 'retry_of': record.id,
+                         'delivered': retry.delivered, 'error': retry.error}}
+
     @app.post(f'/api/{API_VERSION}/run/projects/{{project_id}}/quota')
     def set_quota(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)
@@ -1949,7 +2018,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'project': 'prj.project.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'notifications': 'run.task.read', 'users': 'gov.user.read', 'project': 'prj.project.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。
