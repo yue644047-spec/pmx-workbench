@@ -421,10 +421,85 @@ def create_app() -> FastAPI:
         project = ProjectService(session).approve_qg0(project_id=project_id, approver=p.user_id, comment=(body or {}).get('comment', ''), trace_id=p.trace_id)
         return {'data': {'project_id': project.id, 'qg0_state': project.qg0_state}}
 
+    @app.get(f'/api/{API_VERSION}/prj/projects/{{project_id}}/admin')
+    def project_admin(project_id: str, session=Depends(session_dep),
+                      p: Principal = Depends(principal)):
+        '''项目成员、配额与状态：一屏需要的全部事实。
+
+        读走 `prj.project.read`，写走 `prj.project.manage`——「能看成员」和「能换人」
+        不该是同一个能力。候选成员只返回仍在岗的账号，停用的人不能再被分配角色。
+        '''
+        from sqlalchemy import select as sa_select
+        from ..prj.models import STATE_TRANSITIONS
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='prj.project.read',
+                  project_id=project_id, trace_id=p.trace_id)
+        prj = ProjectService(session)
+        project = prj.get(project_id)
+        members = []
+        for item in prj.members(project_id):
+            user = session.get(User, item['user_id'])
+            members.append({**item, 'display_name': (user.display_name if user else ''),
+                            'active': bool(user.active) if user else False})
+        candidates = [{'user_id': user.id, 'display_name': user.display_name,
+                       'department': user.department}
+                      for user in session.execute(
+                          sa_select(User).where(User.active.is_(True)).order_by(User.id)).scalars()]
+        return {'data': {
+            'project_id': project.id, 'code': project.code, 'name': project.name,
+            'indication': project.indication, 'region': project.region,
+            'data_class': project.data_class, 'owner_id': project.owner_id,
+            'compliance_owner_id': project.compliance_owner_id,
+            'qg0_state': project.qg0_state, 'state': project.state,
+            'read_only': project.read_only,
+            'archived_at': project.archived_at.isoformat() if project.archived_at else '',
+            'quota': Scheduler(session).quota_of(project_id),
+            'members': members,
+            'allowed_transitions': list(STATE_TRANSITIONS.get(project.state, ())),
+            'can_manage': gov.is_allowed(user_id=p.user_id, capability='prj.project.manage',
+                                         project_id=project_id),
+        }, 'meta': {'candidates': candidates, 'system_roles': list(SYSTEM_ROLES)}}
+
     @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/members', status_code=201)
     def add_member(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
-        member = ProjectService(session).add_member(project_id=project_id, user_id=body['user_id'], role=body['role'], actor=p.user_id)
-        return {'data': {'project_id': project_id, 'user_id': member.user_id, 'role': member.role}}
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='prj.project.manage',
+                  project_id=project_id, trace_id=p.trace_id)
+        try:
+            member = ProjectService(session).add_member(project_id=project_id, user_id=body['user_id'], role=body['role'], actor=p.user_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'project_id': project_id, 'user_id': member['user_id'], 'role': member['role']}}
+
+    @app.delete(f'/api/{API_VERSION}/prj/projects/{{project_id}}/members')
+    def remove_member(project_id: str, user_id: str=Query(...), role: str=Query(...),
+                      session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''撤销项目成员：与授予共用 `prj.project.manage`——能发就得能收。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='prj.project.manage',
+                  project_id=project_id, trace_id=p.trace_id)
+        try:
+            ProjectService(session).revoke_member(project_id=project_id, user_id=user_id,
+                                                  role=role, actor=p.user_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'project_id': project_id, 'user_id': user_id, 'role': role,
+                         'revoked': True}}
+
+    @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/transition')
+    def transition_project(project_id: str, body: dict[str, Any],
+                           session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''项目状态流转（PRJ-03）。归档必须写原因：归档后只读，且不能直接解冻。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='prj.project.manage',
+                  project_id=project_id, trace_id=p.trace_id)
+        try:
+            project = ProjectService(session).transition(
+                project_id=project_id, target=str(body.get('target', '')),
+                actor=p.user_id, reason=str(body.get('reason', '')))
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'project_id': project.id, 'state': project.state}}
 
     @app.post(f'/api/{API_VERSION}/prj/projects/{{project_id}}/datasets', status_code=201)
     def create_dataset(project_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1734,7 +1809,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'project': 'prj.project.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

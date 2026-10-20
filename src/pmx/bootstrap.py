@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+from sqlalchemy import select
+
 from .db import create_all, get_engine, session_scope
-from .gov.models import User
+from .gov.models import PermissionEntry, User
 from .gov.service import GovernanceService
 
 ADMIN = "admin"
@@ -45,6 +47,13 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("gov.gate.read", "数据管理员"),
     ("prj.project.create", "系统管理员"),
     ("prj.project.create", "项目负责人"),
+    # 项目成员 / 配额 / 归档：看与改分开。项目负责人能管自己项目，
+    # 审阅人只需要看（成员与状态是评审上下文的一部分）
+    ("prj.project.read", "系统管理员"),
+    ("prj.project.read", "项目负责人"),
+    ("prj.project.read", "审阅人"),
+    ("prj.project.manage", "系统管理员"),
+    ("prj.project.manage", "项目负责人"),
     # 数据链（S1）：导入 → 质检 → 登记 → 锁库
     ("ext.import", "系统管理员"),
     ("ext.import", "数据管理员"),
@@ -125,6 +134,38 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _baseline_entries() -> set[tuple[str, str, str]]:
+    """基线能力位（去重后是 (角色, 能力, allow) 三元组）。"""
+    return {(role, capability, "allow") for capability, role in BASELINE_CAPABILITIES}
+
+
+def _upgrade_matrix(gov: GovernanceService, session, created: dict[str, object]) -> None:
+    """把基线里新增的能力位补进已生效矩阵；已有条目一条不动。
+
+    为什么需要这一步：矩阵是**全集**且只在「没有生效版本」时才初始化，
+    所以代码里新增能力位后，老库不会自动拿到——界面会显示「权限矩阵未覆盖」。
+    这里只在确实缺少基线条目时才走一次「起草 → 复核 → 生效」，
+    并且是**合并**而不是替换，避免把机构自己改过的权限集冲掉。
+    """
+    active = gov.active_matrix()
+    if active is None:
+        version = gov.draft_matrix(author=ADMIN, entries=sorted(_baseline_entries()))
+        gov.review_matrix(version=version.version, reviewer=COMPLIANCE)
+        gov.publish_matrix(version=version.version, actor=COMPLIANCE)
+        created["matrix_version"] = version.version
+        return
+    current = {(row.role, row.capability, row.effect) for row in session.execute(
+        select(PermissionEntry).where(PermissionEntry.version == active.version)).scalars()}
+    missing = sorted(_baseline_entries() - current)
+    if not missing:
+        return
+    version = gov.draft_matrix(author=ADMIN, entries=sorted(current | set(missing)))
+    gov.review_matrix(version=version.version, reviewer=COMPLIANCE)
+    gov.publish_matrix(version=version.version, actor=COMPLIANCE)
+    created["matrix_upgraded_to"] = version.version
+    created["matrix_added"] = [f"{role}:{capability}" for role, capability, _ in missing]
+
+
 def seed(session) -> dict[str, object]:
     gov = GovernanceService(session)
     created: dict[str, object] = {}
@@ -135,14 +176,7 @@ def seed(session) -> dict[str, object]:
             created[user_id] = "created"
     gov.grant_role(user_id=ADMIN, role="系统管理员", actor="bootstrap")
     gov.grant_role(user_id=COMPLIANCE, role="审阅人", actor="bootstrap")
-
-    if gov.active_matrix() is None:
-        # 去重：同 (角色, 能力) 只登记一次，避免重复条目撞唯一约束
-        entries = sorted({(role, cap, "allow") for cap, role in BASELINE_CAPABILITIES})
-        version = gov.draft_matrix(author=ADMIN, entries=entries)
-        gov.review_matrix(version=version.version, reviewer=COMPLIANCE)
-        gov.publish_matrix(version=version.version, actor=COMPLIANCE)
-        created["matrix_version"] = version.version
+    _upgrade_matrix(gov, session, created)
     return created
 
 

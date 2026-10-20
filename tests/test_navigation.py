@@ -29,13 +29,14 @@ def test_管理员能看到全部入口(client):
     keys = allowed_keys(client, "admin")
     assert set(keys) == {"intake", "chain", "datasets", "mapping", "ocr", "nlme", "runs",
                          "models", "params", "report", "gates", "export", "reproduce",
-                         "quality", "audit", "users", "engine"}
+                         "quality", "audit", "users", "project", "engine"}
 
 
 def test_审阅人只看得到报告与质量门(client):
-    # 质量门总览与「谁签过字」共用 gov.gate.read：审阅人两屏都该看得到
+    # 质量门总览与「谁签过字」共用 gov.gate.read：审阅人两屏都该看得到；
+    # 项目成员与状态是评审上下文的一部分，所以也能看（但改不了，见 test_project_admin）
     keys = allowed_keys(client, "compliance.officer")
-    assert set(keys) == {"report", "quality", "gates"}
+    assert set(keys) == {"report", "quality", "gates", "project"}
 
 
 def test_审计员能看到审计入口(client):

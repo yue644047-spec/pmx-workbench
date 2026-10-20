@@ -33,6 +33,7 @@ import IntakeView from "./IntakeView.jsx";
 import RunView from "./RunView.jsx";
 import ModelView from "./ModelView.jsx";
 import ParamsView from "./ParamsView.jsx";
+import ProjectView from "./ProjectView.jsx";
 import LoginView from "./LoginView.jsx";
 import TeamStrip from "./TeamStrip.jsx";
 import { clearSession, getToken, getUserId } from "./auth.js";
@@ -67,7 +68,7 @@ function formatRate(value) {
 // 需要项目的屏：没有项目时统一给「先选一个项目」，不要各屏各写一套空态。
 // chain 不在其中：它本来就要在「还没建项目」时显示链路起点。
 const PROJECT_TABS = new Set(["datasets", "intake", "nlme", "runs", "models",
-                              "report", "quality", "reproduce"]);
+                              "report", "quality", "reproduce", "project"]);
 
 // 与项目无关的屏：顶栏别写「未选择项目」，否则看起来像这些屏缺前置条件。
 const GLOBAL_TABS = new Set(["params", "audit", "users", "engine"]);
@@ -302,6 +303,7 @@ export default function App() {
       {tab === "gates" && <GatesView projectId={overview?.project || ""} />}
       {tab === "audit" && <AuditView />}
       {tab === "users" && <UsersView projects={overview?.projects || []} />}
+      {overview?.project && tab === "project" && <ProjectView projectId={overview.project} />}
       {tab === "engine" && <EngineView />}
       {overview?.project && tab === "report" && <ReportView projectId={overview.project} />}
       {tab === "export" && <ExportView projectId={overview?.project || ""} />}

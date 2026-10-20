@@ -142,12 +142,17 @@ class ProjectService:
 
     def add_member(self, *, project_id: str, user_id: str, role: str, actor: str) -> dict[str, str]:
         """项目内成员授权：角色合法性、互斥与审计统一走治理服务，避免两套规则。"""
-        self.get(project_id)
+        project = self.get(project_id)
+        if project.read_only:
+            raise PlatformError("项目已归档，只读：不能再添加成员（解冻须走变更控制）")
         link = self.gov.grant_role(user_id=user_id, role=role, actor=actor, scope="project",
                                    project_id=project_id)
         return {"project_id": project_id, "user_id": link.user_id, "role": link.role}
 
     def revoke_member(self, *, project_id: str, user_id: str, role: str, actor: str) -> None:
+        project = self.get(project_id)
+        if project.read_only:
+            raise PlatformError("项目已归档，只读：不能再撤销成员（解冻须走变更控制）")
         self.gov.revoke_role(user_id=user_id, role=role, actor=actor, project_id=project_id)
 
     def members(self, project_id: str) -> list[dict[str, str]]:
@@ -157,18 +162,23 @@ class ProjectService:
 
     # ---------------- PRJ-03 ----------------
 
-    def transition(self, *, project_id: str, target: str, actor: str) -> Project:
+    def transition(self, *, project_id: str, target: str, actor: str,
+                   reason: str = "") -> Project:
         project = self.get(project_id)
         if target not in PROJECT_STATES:
             raise PlatformError(f"未知项目状态：{target}")
         if target not in STATE_TRANSITIONS.get(project.state, ()):
             raise PlatformError(f"不允许的状态流转：{project.state} → {target}（解冻须走变更控制）")
+        # 归档后整项目只读，且不能直接解冻——按错一下就没有回头路，所以必须写原因
+        if target == STATE_ARCHIVED and not reason.strip():
+            raise PlatformError("归档必须填写原因（归档后只读，解冻须走变更控制）")
         before = {"state": project.state}
         project.state = target
         if target == STATE_ARCHIVED:
             project.archived_at = utcnow()
         self.audit.record(actor_id=actor, action="update", object_type="project",
-                          object_id=project_id, before=before, after={"state": target})
+                          object_id=project_id, reason=reason, before=before,
+                          after={"state": target})
         self.session.flush()
         return project
 

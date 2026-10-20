@@ -106,6 +106,6 @@ def test_归档后只读且解冻需走变更控制(prj):
     prj.transition(project_id=project.id, target="锁定", actor="u1")
     with pytest.raises(PlatformError):
         prj.transition(project_id=project.id, target="进行中", actor="u1")   # 不允许回退
-    prj.transition(project_id=project.id, target="归档", actor="u1")
+    prj.transition(project_id=project.id, target="归档", actor="u1", reason="项目结题")
     with pytest.raises(AuthDenied):
         prj.assert_can_create_controlled_entity(project_id=project.id, actor="u1", kind="模型")

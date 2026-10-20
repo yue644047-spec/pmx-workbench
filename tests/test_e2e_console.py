@@ -312,6 +312,35 @@ def test_审计页能看到链校验结果与记录(served_app, browser):
     page.close()
 
 
+def test_项目成员与配额页能看成员与配额(served_app, browser):
+    """项目是第一层对象：成员、配额、状态必须在一屏里看得到，而且能加人。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-PRJ")
+    # 概览默认选中哪个项目不归本用例管：按名字点左栏，确保看的是刚建的项目
+    page.locator(".pmx-ws__node", has_text="P-E2E-PRJ 冒烟项目").first.click()
+    page.wait_for_timeout(1500)
+    page.locator('[data-testid="tree-project"]').click()
+    page.wait_for_timeout(2000)
+
+    section = page.locator('[data-testid="project-admin"]')
+    assert section.count() == 1, "项目成员与配额页没渲染"
+    assert "P-E2E-PRJ" in section.inner_text()
+    assert page.locator('[data-testid="project-members"]').count() == 1
+    assert page.locator('[data-testid="project-member-add"]').count() == 1
+    assert page.locator('[data-testid="project-quota"]').count() == 1
+
+    # 真加一个人：候选来自服务端在岗名单，不是前端硬编码
+    # 用 admin（系统管理员不参与签署链，不会与默认角色「建模科学家」撞互斥）
+    assert _select_option_by_id(page, "member-user", "admin"), "候选成员下拉里没有人"
+    page.locator('[data-testid="project-member-submit"]').click()
+    page.wait_for_timeout(2000)
+    assert "admin" in page.inner_text('[data-testid="project-members"]')
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "project.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def _seed_queued_run(project_id: str, task_id: str) -> None:
     """往服务那个临时库里塞一条排队中的运行（取消/重跑需要有东西可点）。"""
     from sqlalchemy import create_engine
