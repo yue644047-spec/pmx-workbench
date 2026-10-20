@@ -439,6 +439,19 @@ def test_模型比较能并列参数差异(served_app, browser):
         }""", project_id)
     assert made == [201, 201], f"建模型失败：{made}"
 
+    fitted = page.evaluate(
+        """async (projectId) => {
+            const record = async (model, ofv) => fetch('/api/v1/mod/fits', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({project_id: projectId, model, ofv,
+                    n_params: 3, n_obs: 40, method: 'FO', engine_ref: 'nlme@1.0.0',
+                    converged: true}),
+            }).then((res) => res.status);
+            return [await record('M-CMP-1@1', 120.0), await record('M-CMP-2@1', 118.5)];
+        }""", project_id)
+    assert fitted == [201, 201], f"登记拟合结果失败：{fitted}"
+
     page.locator('[data-testid="tree-compare"]').click()
     page.wait_for_selector('[data-testid="model-compare-list"] tbody tr', timeout=15000)
     rows = page.locator('[data-testid="model-compare-list"] tbody tr')
@@ -455,7 +468,12 @@ def test_模型比较能并列参数差异(served_app, browser):
     assert "M-CMP-1@1" in text and "M-CMP-2@1" in text
     params = page.inner_text('[data-testid="compare-params"]')
     assert "CL" in params and "不同" in params
-    assert "不做模型优劣判定" in page.inner_text('[data-testid="compare-fit-note"]')
+    # 拟合统计真的并列出来，并给出 ΔOFV；不是只有一句"没有数据"
+    fits = page.inner_text('[data-testid="compare-fits"]')
+    assert "120" in fits and "118.5" in fits and "nlme@1.0.0" in fits
+    assert "-1.5" in page.inner_text('[data-testid="compare-delta"]')
+    assert "ΔOFV" in page.inner_text('[data-testid="compare-fit-note"]')
+    assert page.locator('[data-testid="fit-record"]').count() == 1, "缺少拟合结果登记入口"
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "model-compare.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

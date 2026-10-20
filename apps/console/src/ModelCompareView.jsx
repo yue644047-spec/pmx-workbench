@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Button, InlineLoading, InlineNotification, Tag } from "@carbon/react";
+import { Button, Checkbox, InlineLoading, InlineNotification, Select, SelectItem, Tag, TextInput } from "@carbon/react";
 import { authHeaders } from "./api.js";
 
 // 模型比较（MOD-04 最小版）。
@@ -21,6 +21,13 @@ export default function ModelCompareView({ projectId }) {
   const [meta, setMeta] = useState({});
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [fitModel, setFitModel] = useState("");
+  const [fitOfv, setFitOfv] = useState("");
+  const [fitK, setFitK] = useState("2");
+  const [fitN, setFitN] = useState("");
+  const [fitMethod, setFitMethod] = useState("FO");
+  const [fitConverged, setFitConverged] = useState(true);
+  const [fitNotice, setFitNotice] = useState(null);
 
   useEffect(() => {
     if (!projectId) { setModels(null); return; }
@@ -36,6 +43,7 @@ export default function ModelCompareView({ projectId }) {
         setSelected([]);
         setResult(null);
         setError(null);
+        setFitModel(body.data?.[0]?.model_id || "");
       })
       .catch((err) => setError(err.message));
   }, [projectId]);
@@ -62,6 +70,32 @@ export default function ModelCompareView({ projectId }) {
       if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
       setResult(body.data);
       setMeta(body.meta || {});
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const recordFit = async () => {
+    setBusy(true);
+    setError(null);
+    setFitNotice(null);
+    try {
+      const res = await fetch("/api/v1/mod/fits", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          project_id: projectId, model: fitModel, ofv: Number(fitOfv),
+          n_params: Number(fitK), n_obs: Number(fitN), method: fitMethod,
+          converged: fitConverged,
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
+      setFitNotice(`已登记 ${body.data.model} 的拟合结果（OFV ${body.data.ofv}）`);
+      // 已经选了多个模型就顺手重算一次比较，免得用户再点一次
+      if (selected.length >= 2) await compare();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -144,9 +178,63 @@ export default function ModelCompareView({ projectId }) {
         <div data-testid="model-compare-result">
           <h3>并列结果</h3>
           {(meta.fit_statistics_note || !meta.fit_statistics_available) && (
-            <p className="pmx-warn" data-testid="compare-fit-note">
+            <p className={meta.fit_statistics_available
+                          ? (meta.fit_comparable ? "pmx-muted" : "pmx-warn")
+                          : "pmx-warn"}
+               data-testid="compare-fit-note">
               {meta.fit_statistics_note || "未找到已持久化的拟合统计量，本屏不做模型优劣判定。"}
             </p>
+          )}
+
+          {result.models.some((item) => item.fit_statistics.available) && (
+            <>
+              <h3>拟合统计</h3>
+              <div className="pmx-table-wrap">
+                <table className="pmx-table" data-testid="compare-fits">
+                  <thead>
+                    <tr>
+                      <th>项</th>
+                      {result.models.map((item) => (
+                        <th key={item.model_id} className="pmx-mono">{item.model}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[
+                      ["OFV", (stats) => stats.ofv == null ? "未登记" : String(stats.ofv)],
+                      ["参数个数", (stats) => stats.n_params == null ? "—" : String(stats.n_params)],
+                      ["观测数", (stats) => stats.n_obs == null ? "—" : String(stats.n_obs)],
+                      ["方法", (stats) => stats.method || "—"],
+                      ["引擎", (stats) => stats.engine_ref || "—"],
+                      ["数据集", (stats) => stats.dataset || "—"],
+                      ["收敛", (stats) => stats.converged === undefined ? "—" : (stats.converged ? "是" : "否")],
+                      ["记录时间", (stats) => stats.recorded_at?.replace("T", " ").slice(0, 19) || "—"],
+                    ].map(([label, render]) => (
+                      <tr key={label}>
+                        <td className="pmx-muted">{label}</td>
+                        {result.models.map((item) => (
+                          <td key={`${label}-${item.model_id}`} className="pmx-mono">
+                            {render(item.fit_statistics)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {result.comparison.delta_ofv?.length > 0 && (
+                <p className="pmx-muted" data-testid="compare-delta">
+                  {result.comparison.fit_comparable
+                    ? "ΔOFV（相对第一个有结果的模型）："
+                    : "ΔOFV 不可比："}
+                  {result.comparison.delta_ofv.map((item) => (
+                    item.delta === null
+                      ? `${item.model}（${item.reason}）`
+                      : `${item.model}：${item.delta}`
+                  )).join("；")}
+                </p>
+              )}
+            </>
           )}
 
           <div className="pmx-table-wrap">
@@ -230,6 +318,43 @@ export default function ModelCompareView({ projectId }) {
             变量不同：{result.comparison.variables_changed ? "是" : "否"}
           </p>
         </div>
+      )}
+
+      {models.length > 0 && (
+        <>
+          <h3>登记拟合结果</h3>
+          <p className="pmx-muted">
+            目标函数值来自引擎输出；本版需**手工登记**（自动回写待接运行域）。
+            登记时冻结模型、数据集、引擎与方法——比较时据此判断两个 OFV 能不能直接相减。
+          </p>
+          <div className="pmx-form" data-testid="fit-record">
+            <Select id="fit-model" size="sm" labelText="模型" value={fitModel}
+                    onChange={(event) => setFitModel(event.target.value)}>
+              {models.map((item) => (
+                <SelectItem key={item.model_id} value={item.model_id}
+                            text={`${item.model}（${item.name || "—"}）`} />
+              ))}
+            </Select>
+            <TextInput id="fit-ofv" type="number" size="sm" labelText="目标函数值 OFV"
+                       value={fitOfv} onChange={(event) => setFitOfv(event.target.value)} />
+            <TextInput id="fit-k" type="number" size="sm" labelText="参数个数 k"
+                       value={fitK} onChange={(event) => setFitK(event.target.value)} />
+            <TextInput id="fit-n" type="number" size="sm" labelText="观测数 n"
+                       value={fitN} onChange={(event) => setFitN(event.target.value)} />
+            <Select id="fit-method" size="sm" labelText="拟合方法" value={fitMethod}
+                    onChange={(event) => setFitMethod(event.target.value)}>
+              {["FO", "FOCE", "SAEM", "其他"].map((name) => (
+                <SelectItem key={name} value={name} text={name} />
+              ))}
+            </Select>
+            <Checkbox id="fit-converged" labelText="已收敛" checked={fitConverged}
+                      onChange={(event, { checked }) => setFitConverged(checked)} />
+            <Button size="sm" disabled={busy || !fitModel || !fitOfv || !fitN}
+                    onClick={recordFit} data-testid="fit-record-submit">登记</Button>
+          </div>
+          {fitNotice && <InlineNotification kind="success" lowContrast
+                                            title="已登记" subtitle={fitNotice} />}
+        </>
       )}
     </section>
   );

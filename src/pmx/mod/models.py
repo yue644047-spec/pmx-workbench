@@ -100,3 +100,39 @@ class RecomputeRecord(Base):
     differences: Mapped[list] = mapped_column(JSON, default=list)
     actor: Mapped[str] = mapped_column(default="")
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+# 拟合方法白名单：比较时只有同方法、同数据集、同引擎的结果才谈得上「可比」
+FIT_METHODS = ("FO", "FOCE", "SAEM", "其他")
+
+
+class FitResult(Base):
+    """一次拟合的目标函数与规模（MOD-04 的数据基础）。
+
+    为什么单独建表而不是塞进 run_task.params：目标函数值、参数个数与观测数
+    是**统计比较的输入**，需要结构化、可查询、可审计；塞进 JSON 里既查不了，
+    也没法在比较时稳定判断「能不能比」。
+
+    刻意不在这里算 AIC/BIC：本平台的 OFV 是加权目标函数，不保证等于
+    -2 log-likelihood；用错口径算出来的 AIC/BIC 看起来标准，实际上不可比。
+    """
+
+    __tablename__ = "mod_fit_result"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=lambda: new_id("fit"))
+    project_id: Mapped[str] = mapped_column(index=True)
+    model_id: Mapped[str] = mapped_column(index=True)
+    model_ref: Mapped[str] = mapped_column(default="")
+    dataset_code: Mapped[str] = mapped_column(default="")
+    dataset_version: Mapped[int] = mapped_column(default=1)
+    engine_ref: Mapped[str] = mapped_column(default="")
+    method: Mapped[str] = mapped_column(default="FO")
+    ofv: Mapped[float] = mapped_column(default=0.0)
+    n_params: Mapped[int] = mapped_column(default=0)
+    n_obs: Mapped[int] = mapped_column(default=0)
+    converged: Mapped[bool] = mapped_column(default=False)
+    experimental: Mapped[bool] = mapped_column(default=False)
+    source_task_id: Mapped[str] = mapped_column(default="")
+    note: Mapped[str] = mapped_column(default="")
+    created_by: Mapped[str] = mapped_column(default="")
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)

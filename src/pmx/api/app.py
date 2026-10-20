@@ -1243,6 +1243,7 @@ def create_app() -> FastAPI:
         '''
         import json
 
+        from ..mod.fits import FitResultService
         from ..mod.models import ModelDefinition, Reproducibility
         from ..run.models import RunTask
 
@@ -1275,11 +1276,17 @@ def create_app() -> FastAPI:
             runs = list(session.execute(select(RunTask).where(
                 RunTask.project_id == project_id,
                 RunTask.model_ref == row.ref)).scalars())
-            ofvs = []
-            for task in runs:
-                computed = task.params.get('computed') if isinstance(task.params, dict) else None
-                if isinstance(computed, dict) and 'ofv' in computed:
-                    ofvs.append(computed['ofv'])
+            latest = FitResultService(session).latest(project_id=project_id, model_id=row.id)
+            fit_statistics = {'available': latest is not None}
+            if latest is not None:
+                fit_statistics.update({
+                    'fit_id': latest.id, 'ofv': latest.ofv,
+                    'n_params': latest.n_params, 'n_obs': latest.n_obs,
+                    'method': latest.method, 'engine_ref': latest.engine_ref,
+                    'dataset': f'{latest.dataset_code}@{latest.dataset_version}',
+                    'converged': latest.converged,
+                    'experimental': latest.experimental,
+                    'recorded_at': latest.created_at.isoformat() if latest.created_at else ''})
             models.append({
                 'model_id': row.id, 'model': row.ref, 'name': row.name,
                 'state': row.state, 'author': row.author,
@@ -1294,8 +1301,7 @@ def create_app() -> FastAPI:
                 'engine_ref': triple.engine_ref if triple else '',
                 'has_env_snapshot': bool(triple and triple.env_snapshot),
                 'run_count': len(runs),
-                'fit_statistics': {'available': bool(ofvs),
-                                   'ofv': ofvs[-1] if ofvs else None}})
+                'fit_statistics': fit_statistics})
 
         def _canonical(value: Any) -> str:
             return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
@@ -1307,7 +1313,41 @@ def create_app() -> FastAPI:
             parameters.append({'name': name, 'values': values,
                                'changed': len({_canonical(value) for value in present}) > 1})
 
-        fit_available = any(model['fit_statistics']['available'] for model in models)
+        fitted = [model for model in models if model['fit_statistics']['available']]
+        fit_available = bool(fitted)
+        comparable = False
+        delta_ofv: list[dict[str, Any]] = []
+        if not fit_available:
+            fit_note = ('未登记拟合结果（OFV / 参数个数 / 观测数）；'
+                        '本屏只并列定义与复现状态，不做模型优劣判定')
+        else:
+            keys = {(item['fit_statistics']['dataset'], item['fit_statistics']['engine_ref'],
+                     item['fit_statistics']['method']) for item in fitted}
+            comparable = (len(fitted) >= 2 and len(keys) == 1
+                          and all(item['fit_statistics']['converged'] for item in fitted))
+            reference = fitted[0]
+            for item in models:
+                stats = item['fit_statistics']
+                if not stats['available']:
+                    delta_ofv.append({'model': item['model'], 'delta': None,
+                                      'reason': '未登记拟合结果'})
+                elif not stats['converged']:
+                    delta_ofv.append({'model': item['model'], 'delta': None,
+                                      'reason': '拟合未收敛'})
+                elif not comparable:
+                    delta_ofv.append({'model': item['model'], 'delta': None,
+                                      'reason': '数据集/引擎/方法不一致'})
+                else:
+                    delta_ofv.append({'model': item['model'],
+                                      'delta': round(stats['ofv']
+                                                     - reference['fit_statistics']['ofv'], 6)})
+            if len(fitted) < 2:
+                fit_note = '只有一个模型登记了拟合结果，无法并列比较'
+            elif not comparable:
+                fit_note = '数据集、引擎或拟合方法不一致（或有未收敛结果），OFV 不可直接相减'
+            else:
+                fit_note = ('ΔOFV 以第一个有结果的模型为基准；'
+                            '本版不做显著性判定（未确认似然口径）')
         return {'data': {
             'models': models,
             'parameters': parameters,
@@ -1317,11 +1357,67 @@ def create_app() -> FastAPI:
                 'covariates_changed': len({_canonical(m['covariates']) for m in models}) > 1,
                 'variables_changed': len({_canonical(m['variables']) for m in models}) > 1,
                 'fit_statistics_available': fit_available,
+                'fit_comparable': comparable,
+                'delta_ofv': delta_ofv,
             },
         }, 'meta': {'model_count': len(models),
                     'fit_statistics_available': fit_available,
-                    'fit_statistics_note': '' if fit_available else
-                    '未找到已持久化的拟合目标函数值（OFV/AIC/BIC）；本屏只并列定义与复现状态，不做模型优劣判定'}}
+                    'fit_comparable': comparable,
+                    'fit_statistics_note': fit_note}}
+
+    @app.post(f'/api/{API_VERSION}/mod/fits', status_code=201)
+    def record_fit(body: dict[str, Any], session=Depends(session_dep),
+                   p: Principal=Depends(principal)):
+        '''登记一次拟合结果（MOD-04 的数据基础）。
+
+        只收结构化事实：目标函数值、参数个数、观测数、方法、引擎与数据集。
+        数据集与引擎取自模型与请求，比较时据此判断能不能直接相减。
+        '''
+        from ..mod.fits import FitResultService
+
+        project_id = str(body.get('project_id', ''))
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.model.write', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                               trace_id=p.trace_id)
+        try:
+            fit = FitResultService(session).record(
+                project_id=project_id, model=str(body.get('model') or body.get('model_id') or ''),
+                ofv=body.get('ofv'), n_params=body.get('n_params', 0),
+                n_obs=body.get('n_obs', 0), actor=p.user_id,
+                method=body.get('method', 'FO'), engine_ref=body.get('engine_ref', ''),
+                converged=bool(body.get('converged', True)),
+                experimental=bool(body.get('experimental', False)),
+                source_task_id=body.get('source_task_id', ''), note=body.get('note', ''),
+                trace_id=p.trace_id)
+        except PlatformError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'fit_id': fit.id, 'model': fit.model_ref, 'ofv': fit.ofv,
+                         'n_params': fit.n_params, 'n_obs': fit.n_obs,
+                         'method': fit.method, 'dataset': f'{fit.dataset_code}@{fit.dataset_version}',
+                         'engine_ref': fit.engine_ref, 'converged': fit.converged}}
+
+    @app.get(f'/api/{API_VERSION}/mod/fits')
+    def list_fits(project_id: str=Query(...), model_id: str=Query(default=''),
+                  session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''拟合结果列表：按时间倒序，可按模型过滤。'''
+        from ..mod.fits import FitResultService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                               trace_id=p.trace_id)
+        rows = FitResultService(session).list(project_id=project_id, model_id=model_id)
+        return {'data': [{'fit_id': row.id, 'model': row.model_ref, 'model_id': row.model_id,
+                          'ofv': row.ofv, 'n_params': row.n_params, 'n_obs': row.n_obs,
+                          'method': row.method, 'engine_ref': row.engine_ref,
+                          'dataset': f'{row.dataset_code}@{row.dataset_version}',
+                          'converged': row.converged, 'experimental': row.experimental,
+                          'note': row.note, 'created_by': row.created_by,
+                          'created_at': row.created_at.isoformat() if row.created_at else ''}
+                         for row in rows],
+                'meta': {'count': len(rows)}}
 
     @app.get(f'/api/{API_VERSION}/rep/reports')
     def list_reports(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):

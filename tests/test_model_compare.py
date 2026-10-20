@@ -99,3 +99,103 @@ def test_跨项目模型与无权角色都被拒(client):
                        headers={"X-User-Id": "compliance.officer"},
                        json={"project_id": project_id,
                              "models": ["M1@1", "M2@1"]}).status_code == 403
+
+
+# ---------------- 拟合结果（MOD-04 数据基础） ----------------
+
+def _fit(client, project_id: str, model: str, ofv: float, *, k: int = 3, n: int = 40,
+         method: str = "FO", engine: str = "nlme@1.0.0", converged: bool = True):
+    return client.post(f"{BASE}/mod/fits", headers=ADMIN, json={
+        "project_id": project_id, "model": model, "ofv": ofv, "n_params": k,
+        "n_obs": n, "method": method, "engine_ref": engine,
+        "converged": converged})
+
+
+def test_登记拟合结果后比较给出OFV与差值(client, audit_reader):
+    project_id = _project(client, "P-FIT-1")
+    first = _model(client, project_id, "M1", {"CL": 1.5, "V": 10.0})
+    second = _model(client, project_id, "M2", {"CL": 1.8, "V": 10.0})
+
+    assert _fit(client, project_id, first, 120.0).status_code == 201
+    assert _fit(client, project_id, second, 118.5).status_code == 201
+
+    body = client.post(f"{BASE}/mod/compare", headers=ADMIN, json={
+        "project_id": project_id, "models": [first, second]}).json()
+    assert body["meta"]["fit_statistics_available"] is True
+    assert body["meta"]["fit_comparable"] is True
+    assert body["data"]["comparison"]["fit_comparable"] is True
+    deltas = {item["model"]: item["delta"]
+              for item in body["data"]["comparison"]["delta_ofv"]}
+    assert deltas == {"M1@1": 0.0, "M2@1": -1.5}
+    fits = {item["model"]: item["fit_statistics"] for item in body["data"]["models"]}
+    assert fits["M1@1"]["ofv"] == 120.0
+    assert fits["M1@1"]["n_params"] == 3 and fits["M1@1"]["n_obs"] == 40
+    assert fits["M1@1"]["engine_ref"] == "nlme@1.0.0"
+    assert body["meta"]["fit_statistics_note"].startswith("ΔOFV")
+
+    events = [event for event in audit_reader(object_type="model_fit")]
+    assert len(events) == 2 and all(event.action == "create" for event in events)
+
+
+def test_方法或数据集不同则OFV不可相减(client):
+    project_id = _project(client, "P-FIT-2")
+    first = _model(client, project_id, "M1", {"CL": 1.5})
+    second = _model(client, project_id, "M2", {"CL": 1.8})
+    _fit(client, project_id, first, 120.0, method="FO")
+    _fit(client, project_id, second, 90.0, method="FOCE")
+
+    body = client.post(f"{BASE}/mod/compare", headers=ADMIN, json={
+        "project_id": project_id, "models": [first, second]}).json()
+    assert body["meta"]["fit_statistics_available"] is True
+    assert body["meta"]["fit_comparable"] is False
+    assert "不可直接相减" in body["meta"]["fit_statistics_note"]
+    assert all(item["delta"] is None for item in body["data"]["comparison"]["delta_ofv"])
+    assert all(item["reason"] == "数据集/引擎/方法不一致"
+               for item in body["data"]["comparison"]["delta_ofv"])
+
+
+def test_未收敛与非法拟合结果被如实处理(client):
+    project_id = _project(client, "P-FIT-3")
+    first = _model(client, project_id, "M1", {"CL": 1.5})
+    second = _model(client, project_id, "M2", {"CL": 1.8})
+    _fit(client, project_id, first, 120.0)
+    _fit(client, project_id, second, 119.0, converged=False)
+
+    body = client.post(f"{BASE}/mod/compare", headers=ADMIN, json={
+        "project_id": project_id, "models": [first, second]}).json()
+    assert body["meta"]["fit_comparable"] is False
+    reasons = {item["model"]: item["reason"]
+               for item in body["data"]["comparison"]["delta_ofv"]}
+    assert reasons["M2@1"] == "拟合未收敛"
+
+    # 观测数少于参数个数、未知方法、非法数值都必须拒绝
+    assert _fit(client, project_id, "M1@1", 100.0, k=5, n=3).status_code == 409
+    assert _fit(client, project_id, "M1@1", 100.0, method="BOGUS").status_code == 409
+    assert _fit(client, project_id, "M1@1", "not-a-number").status_code == 409
+    # NaN 不能走 json= 序列化，这里直接发原始 JSON（服务端必须按非有限数拒绝）
+    raw = ('{"project_id": "%s", "model": "M1@1", "ofv": NaN, '
+           '"n_params": 2, "n_obs": 10}' % project_id)
+    assert client.post(f"{BASE}/mod/fits", content=raw,
+                       headers={**ADMIN, "Content-Type": "application/json"}
+                       ).status_code == 409
+
+
+def test_拟合结果需要写权限且可查询(client):
+    project_id = _project(client, "P-FIT-4")
+    model = _model(client, project_id, "M1", {"CL": 1.5})
+    assert _fit(client, project_id, model, 110.0).status_code == 201
+
+    listing = client.get(f"{BASE}/mod/fits", headers=ADMIN,
+                         params={"project_id": project_id}).json()
+    assert listing["meta"]["count"] == 1
+    assert listing["data"][0]["model"] == "M1@1"
+    assert listing["data"][0]["dataset"] == "@1"
+
+    reviewer = {"X-User-Id": "compliance.officer"}
+    assert client.get(f"{BASE}/mod/fits", headers=reviewer,
+                      params={"project_id": project_id}).status_code == 403
+    assert _fit(client, project_id, model, 100.0).status_code == 201   # admin 可写
+    denied = client.post(f"{BASE}/mod/fits", headers=reviewer, json={
+        "project_id": project_id, "model": model, "ofv": 100.0,
+        "n_params": 2, "n_obs": 10}).status_code
+    assert denied == 403
