@@ -333,6 +333,55 @@ def _seed_queued_run(project_id: str, task_id: str) -> None:
         engine.dispose()
 
 
+def _seed_parameter_estimate() -> None:
+    """塞一条「已验证引擎支撑」的参数估计，供参数库屏与初值确认流程用。"""
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from pmx.mod.library import ParameterEstimate
+    from pmx.run.models import Engine
+
+    assert E2E_DATABASE is not None, "服务还没起来"
+    engine = create_engine(f"sqlite+pysqlite:///{E2E_DATABASE}", future=True)
+    try:
+        with Session(engine) as session:
+            existing = session.execute(select(Engine).where(
+                Engine.engine_code == "NCA", Engine.version == "1.0.0")).scalar_one_or_none()
+            if existing is None:
+                session.add(Engine(engine_code="NCA", version="1.0.0",
+                                   capability={"task": ["NCA"]},
+                                   io_contract={"input": "csv", "output": "json"},
+                                   resource_profile={"cpu": 1}, verified=True,
+                                   verification_report="QVR-E2E", registered_by="admin"))
+            if session.get(ParameterEstimate, "par-e2e") is None:
+                session.add(ParameterEstimate(
+                    id="par-e2e", drug="万古霉素", population="患者", route="静脉",
+                    dose_range="1–2 g", structure="一室",
+                    params={"CL": 4.1, "V": 38.0}, source_model_ref="model-vanc-1",
+                    verification_ref="NCA@1.0.0", entered_by="admin"))
+            session.commit()
+    finally:
+        engine.dispose()
+
+
+def _select_option_by_id(page, element_id: str, label_prefix: str) -> bool:
+    """Carbon 的 Select 不一定把 id 放在原生 select 上，所以先按 id 找、再兜底遍历。"""
+    return page.evaluate(
+        """([id, prefix]) => {
+            const candidates = [document.getElementById(id),
+                                ...document.querySelectorAll('select')];
+            for (const select of candidates) {
+                if (!select || !select.options) continue;
+                const option = [...select.options].find((item) => item.text.startsWith(prefix));
+                if (!option) continue;
+                select.value = option.value;
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+            }
+            return false;
+        }""", [element_id, label_prefix])
+
+
 def test_运行页能取消并留下原因与日志(served_app, browser):
     """取消不是点一下就完：必须填原因，取消后列表与日志都要能看到。"""
     page = browser.new_page(viewport={"width": 1400, "height": 900})
@@ -375,5 +424,56 @@ def test_运行页能取消并留下原因与日志(served_app, browser):
     # 这里只塞了一条运行记录，没有配套的锁库数据集——点了必然被服务端拒。
     # 重跑的真正语义（新尝试、序号递增、原记录不动）由 tests/test_run_control.py 覆盖。
     assert page.locator('[data-testid="run-retry"]').count() == 1, "已取消的运行没有重跑入口"
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+def test_参数库能看验证状态并走完确认流程(served_app, browser):
+    """参数库不是一张只读表：验证是否仍有效、跨人群警告、初值确认都必须能在界面上看到。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _seed_parameter_estimate()
+    page.locator('[data-testid="tree-params"]').click()
+    page.wait_for_timeout(2000)
+
+    table = page.locator('[data-testid="params-list"]')
+    assert table.count() == 1, "参数库列表没渲染出来"
+    body = table.inner_text()
+    assert "万古霉素" in body
+    assert "已验证" in body, "没有显示当前验证状态"
+    assert "model-vanc-1" in body
+
+    # 目标人群切成儿童：跨人群套用必须出现警告，而不是让人自己去猜
+    assert _select_option_by_id(page, "filter-target", "儿童"), "找不到目标人群下拉"
+    page.wait_for_timeout(1500)
+    assert page.locator(".pmx-warn").count() >= 1, "跨人群套用没有给警告"
+    assert "跨人群" in page.inner_text("body")
+
+    # 血缘：能追到来源模型与验证记录，并标明验证是否仍有效
+    page.get_by_role("button", name="看血缘").first.click()
+    page.wait_for_timeout(1500)
+    lineage = page.inner_text('[data-testid="param-lineage"]')
+    assert "来源模型" in lineage
+    assert "验证记录" in lineage
+    assert "当前有效" in lineage
+
+    # 初值建议：未确认前「送进拟合」必须不可点
+    page.locator("#sug-model").fill("model-vanc-1")
+    page.locator("#sug-drug").fill("万古霉素")
+    page.locator('[data-testid="suggestion-create"]').click()
+    page.wait_for_timeout(2000)
+    listing = page.locator('[data-testid="suggestion-list"]')
+    assert listing.count() == 1, "建议列表没出现"
+    assert "待人工确认" in listing.inner_text()
+    apply_button = page.locator('[data-testid^="suggestion-apply-"]').first
+    assert apply_button.is_disabled(), "未确认的建议竟然能直接送进拟合"
+    page.locator('[data-testid^="suggestion-confirm-"]').first.click()
+    page.wait_for_timeout(2000)
+    assert "已确认" in page.inner_text('[data-testid="suggestion-list"]')
+    assert not page.locator('[data-testid^="suggestion-apply-"]').first.is_disabled(), "确认后仍然不能送进拟合"
+    page.locator('[data-testid^="suggestion-apply-"]').first.click()
+    page.wait_for_timeout(2000)
+    assert "已进入拟合" in page.inner_text('[data-testid="suggestion-list"]')
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "params.png"), full_page=True)
+
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

@@ -28,8 +28,8 @@ def allowed_keys(client, user_id: str) -> list[str]:
 def test_管理员能看到全部入口(client):
     keys = allowed_keys(client, "admin")
     assert set(keys) == {"intake", "chain", "datasets", "mapping", "ocr", "nlme", "runs",
-                         "models", "report", "gates", "export", "reproduce", "quality",
-                         "audit", "users", "engine"}
+                         "models", "params", "report", "gates", "export", "reproduce",
+                         "quality", "audit", "users", "engine"}
 
 
 def test_审阅人只看得到报告与质量门(client):

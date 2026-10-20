@@ -16,6 +16,7 @@ export const TREE = [
   { key: "nlme", label: "算参数", group: "算一算" },
   { key: "runs", label: "算过的结果", group: "算一算" },
   { key: "models", label: "模型（高级）", group: "算一算" },
+  { key: "params", label: "参数库", group: "算一算" },
   { key: "reproduce", label: "照论文重算一遍", group: "算一算" },
   { key: "report", label: "报告", group: "交付" },
   { key: "gates", label: "质量门", group: "交付" },

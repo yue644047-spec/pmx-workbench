@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
 
 网关口径（API-01 验收）：统一响应结构、统一错误模型（RFC 9457 `application/problem+json`）、
@@ -806,6 +806,76 @@ def create_app() -> FastAPI:
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='mod.param.read', trace_id=p.trace_id)
         return {'data': ParameterLibrary(session).lineage(estimate_id)}
+
+    @app.get(f'/api/{API_VERSION}/mod/parameters')
+    def list_parameters(drug: str=Query(default=''), population: str=Query(default=''), structure: str=Query(default=''), target_population: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''参数库检索：每条带**当前验证状态**与跨人群适用性警告。
+
+        验证状态在读取时重算，而不是存一个布尔值：质量门可能被回退、引擎可能被停用，
+        存下来的「已验证」会变成一句过期的话。
+        '''
+
+        from ..mod.library import POPULATIONS
+        from ..run.models import Engine
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', trace_id=p.trace_id)
+        library = ParameterLibrary(session)
+        rows = library.search(drug=drug or None, population=population or None, structure=structure or None)
+        data = []
+        for row in rows:
+            verified, why = library._verify(row.verification_ref)
+            warning = ''
+            if target_population and population and population != target_population:
+                warning = f'参数来自「{population}」，目标人群为「{target_population}」，跨人群套用须评估适用性'
+            elif target_population and row.population != target_population:
+                warning = f"参数来自「{row.population}」，目标人群为「{target_population}」，跨人群套用须评估适用性"
+            data.append({'estimate_id': row.id, 'drug': row.drug, 'population': row.population, 'route': row.route, 'dose_range': row.dose_range, 'structure': row.structure, 'params': row.params, 'source_model': row.source_model_ref, 'verification_ref': row.verification_ref, 'verified': verified, 'verification_detail': why, 'entered_by': row.entered_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'applicability_warning': warning})
+        engines = session.execute(select(Engine).where(Engine.verified.is_(True))).scalars()
+        return {'data': data, 'meta': {'count': len(data), 'populations': list(POPULATIONS), 'verified_engines': [f'{engine.engine_code}@{engine.version}' for engine in engines], 'target_population': target_population or ''}}
+
+    @app.get(f'/api/{API_VERSION}/mod/suggestions')
+    def list_suggestions(model_ref: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''初值建议列表：来源（参数库 / AI）、警告、是否已人工确认、是否已进入拟合。'''
+
+        from ..mod.library import ValueSuggestion
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', trace_id=p.trace_id)
+        stmt = select(ValueSuggestion)
+        if model_ref:
+            stmt = stmt.where(ValueSuggestion.model_ref == model_ref)
+        rows = session.execute(stmt.order_by(ValueSuggestion.created_at.desc()).limit(200)).scalars()
+        data = [{'suggestion_id': row.id, 'model_ref': row.model_ref, 'target_population': row.target_population, 'params': row.params, 'source': row.source, 'source_text': '参数库' if row.source == 'library' else 'AI 建议', 'estimate_ids': row.estimate_ids or [], 'ai_call_id': row.ai_call_id, 'warnings': row.warnings or [], 'confirmed_by': row.confirmed_by, 'confirmed_at': row.confirmed_at.isoformat() if row.confirmed_at else '', 'applied': row.applied, 'created_at': row.created_at.isoformat() if row.created_at else ''} for row in rows]
+        return {'data': data, 'meta': {'count': len(data), 'pending': sum(1 for item in data if not item['confirmed_by'])}, 'note': '未人工确认的建议不得进入正式拟合（接口层会拒绝）。'}
+
+    @app.post(f'/api/{API_VERSION}/mod/suggestions', status_code=201)
+    def create_suggestion(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生成一条初值建议。不带 ai_params 时从参数库检索；带则记来源为 AI，仍须人工确认。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.write', trace_id=p.trace_id)
+        ai_params = body.get('ai_params') or None
+        row = ParameterLibrary(session).suggest_initial_values(model_ref=body['model_ref'], drug=body['drug'], target_population=body['target_population'], actor=p.user_id, ai_params=ai_params, ai_call_id=body.get('ai_call_id', ''), trace_id=p.trace_id)
+        return {'data': {'suggestion_id': row.id, 'source': row.source, 'params': row.params, 'warnings': row.warnings, 'estimate_ids': row.estimate_ids}, 'meta': {'note': '建议尚未确认，不能直接进入正式拟合'}}
+
+    @app.post(f'/api/{API_VERSION}/mod/suggestions/{{suggestion_id}}/confirm')
+    def confirm_suggestion(suggestion_id: str, body: dict | None=None, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''人工确认初值建议：确认动作留痕，之后才允许进入拟合。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.write', trace_id=p.trace_id)
+        comment = ((body or {}).get('comment') or '').strip()
+        row = ParameterLibrary(session).confirm(suggestion_id=suggestion_id, actor=p.user_id, comment=comment, trace_id=p.trace_id)
+        return {'data': {'suggestion_id': row.id, 'confirmed_by': row.confirmed_by, 'confirmed_at': row.confirmed_at.isoformat() if row.confirmed_at else ''}}
+
+    @app.post(f'/api/{API_VERSION}/mod/suggestions/{{suggestion_id}}/apply')
+    def apply_suggestion(suggestion_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''把已确认的初值送进正式拟合；未确认一律拒绝并写拒绝审计。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.write', trace_id=p.trace_id)
+        row = ParameterLibrary(session).apply_to_fit(suggestion_id=suggestion_id, actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'suggestion_id': row.id, 'applied': row.applied, 'confirmed_by': row.confirmed_by}}
+
 
     @app.get(f'/api/{API_VERSION}/run/queue')
     def queue_snapshot(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1664,7 +1734,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。
