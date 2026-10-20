@@ -12,6 +12,7 @@ Define-XML 未含 codelist、ValueListDef、MethodDef 与 Leaf 引用。
 
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 from typing import Sequence
@@ -23,14 +24,16 @@ from .define import build_define_xml
 README = """PMX Workbench 数据包（内部评审用，不是监管递交包）
 
 包含内容
-- define.xml        数据集的元数据（Define-XML 2.1，仅核心项）
+- define.xml        数据集的元数据（Define-XML 2.1，含 def:leaf 与 PARAMCD 受控术语）
 - datasets/*.xpt    数据集内容（SAS Transport v5）
+- checksums.sha256  数据集文件的 SHA-256 清单
 
 已知限制（必须读）
 1. XPT 为本平台自研写出；写入→读回的自洽性已验证，
    **尚未在 SAS / NONMEM 真机上验证互操作性**，因此不能声称「可直接递交」。
 2. 只有分析域（ADPC）的核心变量，没有 ADSL/ADTTE，也没有 SEND。
-3. Define-XML 未含 codelist（受控术语）、ValueListDef、MethodDef 与 Leaf 引用。
+3. Define-XML 未含 ValueListDef、MethodDef 与 WhereClauseDef；PARAMCD 的 codelist
+   由数据实际取值生成，不是官方 CT 全集的子集声明。
 4. 包内不附 CSV；需要直接查看内容时，用平台的预览/导出功能。
 
 在补齐以上限制之前，本包只能用于内部评审与流程演练。
@@ -42,15 +45,23 @@ def build_package(datasets: Sequence[AdamDataset], *, study_id: str,
     """返回 zip 字节流。"""
     if not datasets:
         raise ValueError("至少需要一个数据集才能打包")
-    define_xml = build_define_xml(datasets, study_id=study_id, study_name=study_name)
+    files = {f"datasets/{dataset.name.lower()}.xpt": _to_xpt(dataset)
+             for dataset in datasets}
+    leaves = {dataset.name: {"href": f"datasets/{dataset.name.lower()}.xpt",
+                             "title": f"{dataset.name.lower()}.xpt"}
+              for dataset in datasets}
+    define_xml = build_define_xml(datasets, study_id=study_id, study_name=study_name,
+                                  leaves=leaves)
+    checksums = "".join(f"{hashlib.sha256(blob).hexdigest()}  {name}\n"
+                        for name, blob in sorted(files.items()))
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("README.txt", README)
         archive.writestr("define.xml", define_xml)
-        for dataset in datasets:
-            archive.writestr(f"datasets/{dataset.name.lower()}.xpt",
-                             _to_xpt(dataset))
+        archive.writestr("checksums.sha256", checksums)
+        for name, blob in files.items():
+            archive.writestr(name, blob)
     return buffer.getvalue()
 
 
