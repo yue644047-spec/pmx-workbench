@@ -1229,8 +1229,99 @@ def create_app() -> FastAPI:
         data = []
         for row in rows:
             triple = session.get(Reproducibility, row.id)
-            data.append({'model': row.ref, 'code': row.code, 'version': row.version, 'state': row.state, 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'definition_hash': row.definition_hash, 'reproducible': bool(triple and triple.marked), 'engine_ref': triple.engine_ref if triple else '', 'engine_image': triple.engine_image if triple else '', 'has_env_snapshot': bool(triple and triple.env_snapshot)})
+            data.append({'model_id': row.id, 'model': row.ref, 'code': row.code, 'version': row.version, 'state': row.state, 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'definition_hash': row.definition_hash, 'reproducible': bool(triple and triple.marked), 'engine_ref': triple.engine_ref if triple else '', 'engine_image': triple.engine_image if triple else '', 'has_env_snapshot': bool(triple and triple.env_snapshot)})
         return {'data': data}
+
+    @app.post(f'/api/{API_VERSION}/mod/compare')
+    def compare_models(body: dict[str, Any], session=Depends(session_dep),
+                       p: Principal=Depends(principal)):
+        '''模型比较（MOD-04 最小版）：并列定义、参数、复现状态与关联运行。
+
+        **不做统计判定**：OFV/AIC/BIC 与嵌套检验需要先持久化每次拟合的
+        目标函数值与参数个数，本版运行记录里没有这些字段。
+        因此这里只回答「两个模型哪里不一样」，不回答「哪个更好」。
+        '''
+        import json
+
+        from ..mod.models import ModelDefinition, Reproducibility
+        from ..run.models import RunTask
+
+        project_id = str(body.get('project_id', ''))
+        refs = body.get('models') or []
+        if not isinstance(refs, list) or not 2 <= len(refs) <= 4:
+            raise BusinessRule('模型比较需要选择 2–4 个模型')
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='mod.param.read', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id,
+                               trace_id=p.trace_id)
+
+        models = []
+        for ref in refs:
+            row = session.get(ModelDefinition, str(ref))
+            if row is None:
+                code, _, version = str(ref).partition('@')
+                try:
+                    number = int(version)
+                except ValueError:
+                    number = 0
+                row = session.execute(select(ModelDefinition).where(
+                    ModelDefinition.project_id == project_id,
+                    ModelDefinition.code == code,
+                    ModelDefinition.version == number)).scalar_one_or_none()
+            if row is None or row.project_id != project_id:
+                raise BusinessRule(f'模型不存在或不属于该项目：{ref}')
+            triple = session.get(Reproducibility, row.id)
+            runs = list(session.execute(select(RunTask).where(
+                RunTask.project_id == project_id,
+                RunTask.model_ref == row.ref)).scalars())
+            ofvs = []
+            for task in runs:
+                computed = task.params.get('computed') if isinstance(task.params, dict) else None
+                if isinstance(computed, dict) and 'ofv' in computed:
+                    ofvs.append(computed['ofv'])
+            models.append({
+                'model_id': row.id, 'model': row.ref, 'name': row.name,
+                'state': row.state, 'author': row.author,
+                'created_at': row.created_at.isoformat() if row.created_at else '',
+                'dataset': f'{row.dataset_code}@{row.dataset_version}',
+                'definition_hash': row.definition_hash,
+                'structure': row.structure, 'params': row.params,
+                'random_effects': row.random_effects, 'covariates': row.covariates,
+                'variables': row.variables, 'assumptions': row.assumptions,
+                'reproducible': bool(triple and triple.marked),
+                'missing': list(triple.missing) if triple else [],
+                'engine_ref': triple.engine_ref if triple else '',
+                'has_env_snapshot': bool(triple and triple.env_snapshot),
+                'run_count': len(runs),
+                'fit_statistics': {'available': bool(ofvs),
+                                   'ofv': ofvs[-1] if ofvs else None}})
+
+        def _canonical(value: Any) -> str:
+            return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+        parameters = []
+        for name in sorted({key for model in models for key in model['params']}):
+            values = [model['params'].get(name) for model in models]
+            present = [value for value in values if value is not None]
+            parameters.append({'name': name, 'values': values,
+                               'changed': len({_canonical(value) for value in present}) > 1})
+
+        fit_available = any(model['fit_statistics']['available'] for model in models)
+        return {'data': {
+            'models': models,
+            'parameters': parameters,
+            'comparison': {
+                'structure_changed': len({_canonical(m['structure']) for m in models}) > 1,
+                'dataset_changed': len({m['dataset'] for m in models}) > 1,
+                'covariates_changed': len({_canonical(m['covariates']) for m in models}) > 1,
+                'variables_changed': len({_canonical(m['variables']) for m in models}) > 1,
+                'fit_statistics_available': fit_available,
+            },
+        }, 'meta': {'model_count': len(models),
+                    'fit_statistics_available': fit_available,
+                    'fit_statistics_note': '' if fit_available else
+                    '未找到已持久化的拟合目标函数值（OFV/AIC/BIC）；本屏只并列定义与复现状态，不做模型优劣判定'}}
 
     @app.get(f'/api/{API_VERSION}/rep/reports')
     def list_reports(project_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -2018,7 +2109,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'notifications': 'run.task.read', 'users': 'gov.user.read', 'project': 'prj.project.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'compare': 'mod.param.read', 'params': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'notifications': 'run.task.read', 'users': 'gov.user.read', 'project': 'prj.project.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

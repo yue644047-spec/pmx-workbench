@@ -35,6 +35,7 @@ import ModelView from "./ModelView.jsx";
 import ParamsView from "./ParamsView.jsx";
 import ProjectView from "./ProjectView.jsx";
 import NotificationView from "./NotificationView.jsx";
+import ModelCompareView from "./ModelCompareView.jsx";
 import LoginView from "./LoginView.jsx";
 import TeamStrip from "./TeamStrip.jsx";
 import { clearSession, getToken, getUserId } from "./auth.js";
@@ -70,7 +71,7 @@ function formatRate(value) {
 // chain 不在其中：它本来就要在「还没建项目」时显示链路起点。
 const PROJECT_TABS = new Set(["datasets", "intake", "nlme", "runs", "models",
                               "report", "quality", "reproduce", "project",
-                              "notifications"]);
+                              "notifications", "compare"]);
 
 // 与项目无关的屏：顶栏别写「未选择项目」，否则看起来像这些屏缺前置条件。
 const GLOBAL_TABS = new Set(["params", "audit", "users", "engine"]);
@@ -284,6 +285,7 @@ export default function App() {
       {overview?.project && tab === "models" && <ModelView projectId={overview.project} />}
 
       {tab === "params" && <ParamsView />}
+      {overview?.project && tab === "compare" && <ModelCompareView projectId={overview.project} />}
 
       {overview?.project && tab === "runs" && <RunView projectId={overview.project} />}
 

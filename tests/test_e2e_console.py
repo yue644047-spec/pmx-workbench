@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -145,8 +146,12 @@ def test_登录后能看到工作台骨架(served_app, browser):
     page.close()
 
 
-def _create_project(page, code: str) -> None:
-    """在页面里用已登录的令牌建一个项目，然后刷新让概览选中它。"""
+def _create_project(page, code: str) -> str:
+    """在页面里用已登录的令牌建一个项目，然后刷新让概览选中它。
+
+    返回项目 ID：调用方不必再靠「概览默认选中哪个」去猜——
+    全量跑时库里有多个项目，猜错就会把数据建到别的项目里。
+    """
     result = page.evaluate(
         """async (code) => {
             const res = await fetch('/api/v1/prj/projects', {
@@ -162,6 +167,7 @@ def _create_project(page, code: str) -> None:
     assert result["status"] in (200, 201), f"建项目失败：HTTP {result['status']} {result['text'][:300]}"
     page.reload(wait_until="networkidle")
     page.wait_for_timeout(1500)
+    return json.loads(result["text"])["data"]["project_id"]
 
 
 def test_没有项目时给出下一步而不是无限转圈(served_app, browser):
@@ -403,6 +409,54 @@ def test_通知中心能看到通道状态与空态(served_app, browser):
     assert "外部通知通道未配置" in page.inner_text("body")
     assert "还没有通知" in page.inner_text("body")
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "notifications.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
+def test_模型比较能并列参数差异(served_app, browser):
+    """模型比较只并列事实：参数差异要标出来，拟合统计没有就说没有。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    project_id = _create_project(page, "P-E2E-CMP")
+    page.locator(".pmx-ws__node", has_text="P-E2E-CMP 冒烟项目").first.click()
+    # 概览是异步重取的：等顶栏真的切到这个项目，再点比较屏
+    page.wait_for_function(
+        """() => {
+            const el = document.querySelector('.pmx-topbar__title');
+            return !!el && el.textContent.includes('P-E2E-CMP');
+        }""", timeout=15000)
+
+    made = page.evaluate(
+        """async (projectId) => {
+            const make = async (code, cl) => fetch('/api/v1/mod/models', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({project_id: projectId, code, name: code,
+                    structure: {compartments: '一室', absorption: '静脉推注'},
+                    params: {CL: cl, V: 10.0}}),
+            }).then((res) => res.status);
+            return [await make('M-CMP-1', 1.5), await make('M-CMP-2', 1.8)];
+        }""", project_id)
+    assert made == [201, 201], f"建模型失败：{made}"
+
+    page.locator('[data-testid="tree-compare"]').click()
+    page.wait_for_selector('[data-testid="model-compare-list"] tbody tr', timeout=15000)
+    rows = page.locator('[data-testid="model-compare-list"] tbody tr')
+    assert rows.count() == 2, "模型列表没有加载出来"
+    box = page.locator('[data-testid="model-compare-list"] input[type="checkbox"]')
+    box.nth(0).check()
+    box.nth(1).check()
+    page.locator('[data-testid="model-compare-submit"]').click()
+    page.wait_for_selector('[data-testid="model-compare-result"]', timeout=15000)
+
+    result = page.locator('[data-testid="model-compare-result"]')
+    assert result.count() == 1, "比较结果没渲染"
+    text = result.inner_text()
+    assert "M-CMP-1@1" in text and "M-CMP-2@1" in text
+    params = page.inner_text('[data-testid="compare-params"]')
+    assert "CL" in params and "不同" in params
+    assert "不做模型优劣判定" in page.inner_text('[data-testid="compare-fit-note"]')
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "model-compare.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
 
