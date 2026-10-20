@@ -1,12 +1,12 @@
-import React, { useEffect, useState } from "react";
-import { InlineLoading, InlineNotification, Tag } from "@carbon/react";
-import { friendlyError, friendlyDetail } from "./messages.js";
+import React, { useCallback, useEffect, useState } from "react";
+import { Button, InlineLoading, InlineNotification, Tag, TextArea } from "@carbon/react";
+import { friendlyDetail } from "./messages.js";
 import { authHeaders } from "./api.js";
 
 
-// 运行列表 + GOF 诊断图。
+// 运行列表 + 诊断图 + 运行日志 + 取消/重跑。
 // 图用内联 SVG 画（不引图表库）：点数少、样式可控、不增加包体。
-// 空态必须说明"为什么没有图"，而不是画一条假线。
+// 空态必须说明"为什么没有图/没有日志"，而不是画一条假线。
 function Scatter({ points, summary }) {
   if (!points.length) return null;
   const values = points.flatMap((point) => [point.dv, point.pred]).filter(Number.isFinite);
@@ -37,40 +37,113 @@ function Scatter({ points, summary }) {
   );
 }
 
+const STATUS_TAG = {
+  完成: "green",
+  运行中: "blue",
+  排队中: "cool-gray",
+  失败: "red",
+  已取消: "magenta",
+};
+
+function seconds_text(value) {
+  if (value === null || value === undefined) return "—";
+  if (value < 60) return `${value.toFixed(1)} 秒`;
+  if (value < 3600) return `${Math.floor(value / 60)} 分 ${Math.round(value % 60)} 秒`;
+  return `${(value / 3600).toFixed(1)} 小时`;
+}
+
+function elapsed_text(run) {
+  if (run.elapsed_seconds !== null && run.elapsed_seconds !== undefined) {
+    return seconds_text(run.elapsed_seconds);
+  }
+  // 取消/失败的排队任务从来没开始跑过：写「未开始」比一个破折号诚实，
+  // 否则看的人会以为是数据没读到。
+  if (!run.started_at && (run.status === "已取消" || run.status === "失败")) return "未开始";
+  return "—";
+}
+
+function read_json(response) {
+  return response.json().then((body) => {
+    if (!response.ok) {
+      throw new Error(`${body.code || response.status}：${friendlyDetail(body.detail) || response.statusText}`);
+    }
+    return body;
+  });
+}
+
 export default function RunView({ projectId }) {
   const [runs, setRuns] = useState(null);
   const [current, setCurrent] = useState("");
   const [diag, setDiag] = useState(null);
+  const [events, setEvents] = useState(null);
   const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [cancelFor, setCancelFor] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  // 取消/重跑之后诊断与日志都会变，但 current 没变——用它强制重取一次
+  const [refresh, setRefresh] = useState(0);
 
-  useEffect(() => {
+  const load_runs = useCallback(() => {
     if (!projectId) return;
     fetch(`/api/v1/run/runs?project_id=${encodeURIComponent(projectId)}`,
           { headers: authHeaders() })
-      .then(async (res) => {
-        const body = await res.json();
-        if (!res.ok) throw new Error(`${body.code || res.status}：${friendlyDetail(body.detail) || res.statusText}`);
-        return body;
-      })
+      .then(read_json)
       .then((body) => {
         setRuns(body.data);
-        setCurrent((prev) => prev || body.data[0]?.task_id || "");
+        setError(null);
+        setCurrent((prev) => {
+          if (prev && body.data.some((run) => run.task_id === prev)) return prev;
+          return body.data[0]?.task_id || "";
+        });
       })
       .catch((err) => setError(err.message));
   }, [projectId]);
 
+  useEffect(() => { load_runs(); }, [load_runs]);
+
   useEffect(() => {
-    if (!current) return;
+    if (!current) {
+      setDiag(null);
+      setEvents(null);
+      return;
+    }
+    let alive = true;
     fetch(`/api/v1/run/tasks/${encodeURIComponent(current)}/diagnostics`,
           { headers: authHeaders() })
-      .then(async (res) => {
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.detail || res.statusText);
-        return body;
-      })
-      .then((body) => setDiag(body))
-      .catch((err) => setError(err.message));
-  }, [current]);
+      .then(read_json)
+      .then((body) => { if (alive) setDiag(body); })
+      .catch((err) => { if (alive) setDiag({ data: { points: [] }, meta: { reason: err.message } }); });
+    fetch(`/api/v1/run/tasks/${encodeURIComponent(current)}/events`,
+          { headers: authHeaders() })
+      .then(read_json)
+      .then((body) => { if (alive) setEvents(body); })
+      .catch((err) => { if (alive) setEvents({ data: [], meta: { reason: err.message } }); });
+    return () => { alive = false; };
+  }, [current, refresh]);
+
+  async function act(path, body) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await fetch(`/api/v1/run/tasks/${encodeURIComponent(current)}/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const parsed = await read_json(response);
+      setNotice({ kind: "success", text: parsed.data?.note || (path === "cancel" ? "已取消" : "已重跑，新的运行已入队") });
+      setCancelFor("");
+      setReason("");
+      if (path === "retry" && parsed.data?.task_id) setCurrent(parsed.data.task_id);
+      setRefresh((value) => value + 1);
+      load_runs();
+    } catch (err) {
+      setNotice({ kind: "error", text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   if (error) {
     return <InlineNotification kind="error" lowContrast title="读取运行失败"
@@ -88,24 +161,50 @@ export default function RunView({ projectId }) {
     );
   }
 
+  const selected = runs.find((run) => run.task_id === current);
+  const can_cancel = selected && (selected.status === "排队中" || selected.status === "运行中");
+  const can_retry = selected && (selected.status === "失败" || selected.status === "已取消");
+
   return (
     <>
-      <section className="pmx-section">
-        <h2>运行（{runs.length}）</h2>
+      <section className="pmx-section" data-testid="run-list">
+        <div className="pmx-section__head">
+          <h2>运行（{runs.length}）</h2>
+          <span className="pmx-muted">
+            {runs.filter((run) => run.status === "运行中").length} 个在跑 ·{" "}
+            {runs.filter((run) => run.status === "排队中").length} 个排队
+          </span>
+        </div>
+        <p className="pmx-muted">
+          「尝试」是同一份输入跑的第几次：重跑会新建一次尝试，原记录不动，方便对比两次结果。
+        </p>
         <table className="pmx-table">
           <thead>
-            <tr><th>运行</th><th>类型</th><th>引擎</th><th>数据集</th><th>状态</th>
+            <tr><th>运行</th><th>类型</th><th>状态</th><th>尝试</th><th>用时</th>
                 <th>提交人</th><th>时间</th><th>选择</th></tr>
           </thead>
           <tbody>
             {runs.map((run) => (
               <tr key={run.task_id}
                   className={run.task_id === current ? "pmx-row is-selected" : "pmx-row"}>
-                <td className="pmx-mono">{run.task_id}</td>
+                <td className="pmx-mono">
+                  {run.task_id}
+                  {run.retry_of && (
+                    <div className="pmx-muted">重跑自 {run.retry_of}</div>
+                  )}
+                </td>
                 <td>{run.task_type}</td>
-                <td className="pmx-mono">{run.engine}</td>
-                <td className="pmx-mono">{run.dataset}</td>
-                <td><Tag type={run.status === "完成" ? "green" : "cool-gray"} size="sm">{run.status}</Tag></td>
+                <td>
+                  <Tag type={STATUS_TAG[run.status] || "cool-gray"} size="sm">{run.status}</Tag>
+                  {run.status === "排队中" && run.queue_position && (
+                    <div className="pmx-muted">队列第 {run.queue_position} 位</div>
+                  )}
+                  {run.status === "已取消" && run.cancel_reason && (
+                    <div className="pmx-muted">原因：{run.cancel_reason}</div>
+                  )}
+                </td>
+                <td className="pmx-mono">第 {run.attempt || 1} 次</td>
+                <td className="pmx-mono">{elapsed_text(run)}</td>
                 <td>{run.submitted_by}</td>
                 <td className="pmx-mono">{run.created_at?.replace("T", " ").slice(0, 19)}</td>
                 <td>
@@ -120,16 +219,82 @@ export default function RunView({ projectId }) {
         </table>
       </section>
 
+      <section className="pmx-section" data-testid="run-actions">
+        <div className="pmx-section__head">
+          <h2>操作（{current}）</h2>
+          {selected?.status && <Tag type={STATUS_TAG[selected.status] || "cool-gray"} size="sm">{selected.status}</Tag>}
+        </div>
+
+        {notice && (
+          <InlineNotification kind={notice.kind === "error" ? "error" : "success"}
+                              lowContrast title={notice.kind === "error" ? "操作被拒" : "已执行"}
+                              subtitle={notice.text} />
+        )}
+
+        {!can_cancel && !can_retry && (
+          <p className="pmx-empty">
+            这次运行已经结束（{selected?.status}），没有可执行的操作。
+            要比对结果请看下面的诊断与日志；要再跑一遍请新建任务。
+          </p>
+        )}
+
+        {can_cancel && cancelFor !== current && (
+          <div className="pmx-inline">
+            <Button kind="danger--tertiary" size="sm" disabled={busy}
+                    data-testid="run-cancel"
+                    onClick={() => { setCancelFor(current); setNotice(null); }}>
+              取消这次运行
+            </Button>
+            <span className="pmx-muted">
+              取消 = 标记终态并释放并发配额。本版不中止外部进程（引擎任务提交时已同步执行完）。
+            </span>
+          </div>
+        )}
+
+        {can_cancel && cancelFor === current && (
+          <div className="pmx-form">
+            <TextArea id="cancel-reason" labelText="取消原因（必填，会写进审计）"
+                      data-testid="run-cancel-reason"
+                      value={reason} rows={2}
+                      onChange={(event) => setReason(event.target.value)} />
+            <div className="pmx-actions">
+              <Button kind="danger" size="sm" disabled={busy || !reason.trim()}
+                      data-testid="run-cancel-confirm"
+                      onClick={() => act("cancel", { reason: reason.trim() })}>
+                {busy ? "提交中…" : "确认取消"}
+              </Button>
+              <Button kind="ghost" size="sm" disabled={busy}
+                      onClick={() => { setCancelFor(""); setReason(""); }}>
+                放弃
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {can_retry && (
+          <div className="pmx-inline">
+            <Button kind="primary" size="sm" disabled={busy}
+                    data-testid="run-retry"
+                    onClick={() => act("retry")}>
+              {busy ? "提交中…" : "按原参数重跑"}
+            </Button>
+            <span className="pmx-muted">
+              会新建一次尝试并指回这次运行；数据集与引擎版本沿用原记录，若已失效会被拒绝并说明原因。
+            </span>
+          </div>
+        )}
+      </section>
+
       <section className="pmx-section">
         <h2>诊断（{current}）</h2>
         {!diag && <InlineLoading description="读取诊断…" />}
-        {diag && (diag.data.points || []).length === 0 && (
+        {diag && (diag.data?.points || []).length === 0 && (
           <p className="pmx-empty">
             这次运行没有可画的诊断点：{diag.meta?.reason || "原因未记录"}。
             <br />系统不会用假数据凑一张图。
           </p>
         )}
-        {diag && (diag.data.points || []).length > 0 && (
+        {diag && (diag.data?.points || []).length > 0 && (
           <>
             <p className="pmx-muted">
               观测值对预测值（{diag.data.metric}）。虚线是 y=x，点越贴近说明拟合越好。
@@ -144,6 +309,42 @@ export default function RunView({ projectId }) {
               </dl>
             )}
           </>
+        )}
+      </section>
+
+      <section className="pmx-section" data-testid="run-log">
+        <div className="pmx-section__head">
+          <h2>运行日志（{current}）</h2>
+          {events?.meta?.current_stage && (
+            <span className="pmx-muted">当前阶段：{events.meta.current_stage}</span>
+          )}
+        </div>
+        {!events && <InlineLoading description="读取日志…" />}
+        {events && (events.data || []).length === 0 && (
+          <p className="pmx-empty">
+            {events.meta?.reason || "这次运行还没有日志事件。"}
+          </p>
+        )}
+        {events && (events.data || []).length > 0 && (
+          <table className="pmx-table pmx-table--inner">
+            <thead>
+              <tr><th>时间</th><th>阶段</th><th>级别</th><th>内容</th><th>脱敏</th></tr>
+            </thead>
+            <tbody>
+              {events.data.map((event, index) => (
+                <tr key={index} className="pmx-row">
+                  <td className="pmx-mono">{event.at?.replace("T", " ").slice(0, 19)}</td>
+                  <td>{event.stage}</td>
+                  <td>
+                    <Tag type={event.level === "warn" ? "red" : event.level === "error" ? "red" : "cool-gray"}
+                         size="sm">{event.level}</Tag>
+                  </td>
+                  <td>{event.message}</td>
+                  <td className="pmx-mono">{event.redacted ? `${event.redacted} 处` : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
       </section>
     </>

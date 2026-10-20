@@ -178,6 +178,10 @@ class Scheduler:
             if task is None or task.status != TASK_QUEUED:
                 continue                              # 状态已被别人改过，跳过
             task.status = TASK_RUNNING
+            # 记开始时间：列表里的「用时」只能靠它算，不能拿创建时间凑，
+            # 否则排队等待会被算进执行时长，看起来像引擎慢。
+            from ..gov.models import utcnow
+            task.started_at = task.started_at or utcnow()
             started.append(task.id)
             self.audit.record(actor_id=actor, action="update", object_type="run_task",
                               object_id=task.id, trace_id=trace_id,

@@ -23,8 +23,9 @@ from ..audit import AuditTrail
 from ..dat.service import DatasetService
 from ..errors import AuthDenied, BusinessRule, EngineUnverified, PlatformError
 from ..storage import ObjectStore
-from .models import (PRIORITIES, STATUS_DISABLED, STATUS_REGISTERED, TASK_QUEUED, TASK_TYPES,
-                     Engine, RunTask)
+from .models import (PRIORITIES, STATUS_DISABLED, STATUS_REGISTERED, TASK_CANCELLED, TASK_DONE,
+                     TASK_FAILED, TASK_QUEUED, TASK_RUNNING, TASK_TERMINAL, TASK_TYPES, Engine,
+                     RunTask)
 
 # 参数组合冲突规则：task_type → [(条件, 冲突说明)]
 CONFLICT_RULES: dict[str, list[tuple[dict[str, Any], str]]] = {
@@ -119,8 +120,13 @@ class RunService:
     def submit_task(self, *, project_id: str, task_type: str, dataset_code: str,
                     dataset_version: int, params: dict[str, Any], actor: str,
                     engine_code: str = "", engine_version: str = "", model_ref: str = "",
-                    priority: str = "生产", trace_id: str = "") -> tuple[RunTask, bool]:
-        """返回 (任务, 是否为重复提交命中既有任务)。"""
+                    priority: str = "生产", trace_id: str = "",
+                    retry_of: str = "", attempt: int = 1) -> tuple[RunTask, bool]:
+        """返回 (任务, 是否为重复提交命中既有任务)。
+
+        重跑（retry_of 非空）是一次**新尝试**，指纹要加上尝试序号，
+        否则会被去重规则拦成「命中既有任务」，重跑按钮就永远点不出第二次。
+        """
         if task_type not in TASK_TYPES:
             raise BusinessRule(f"未知任务类型：{task_type}（限 {TASK_TYPES}）")
         if priority not in PRIORITIES:
@@ -163,6 +169,10 @@ class RunService:
         fp = fingerprint_of(project_id=project_id, task_type=task_type, engine_code=engine_code,
                             engine_version=engine_version, dataset_code=dataset_code,
                             dataset_version=dataset.version, model_ref=model_ref, params=params)
+        if retry_of:
+            # 重跑不复制原任务的指纹：同一份输入跑第二次本来就该产生第二条记录。
+            fp = hashlib.sha256(f"{fp}|retry-of:{retry_of}|attempt:{attempt}"
+                                .encode("utf-8")).hexdigest()
         existing = self.session.execute(
             select(RunTask).where(RunTask.fingerprint == fp)).scalar_one_or_none()
         if existing is not None:
@@ -172,16 +182,99 @@ class RunService:
                        engine_version=engine_version, dataset_code=dataset_code,
                        dataset_version=dataset.version, model_ref=model_ref, params=params,
                        priority=priority, fingerprint=fp, submitted_by=actor,
-                       engine_ref=engine.ref, data_hash=dataset.source_sha256 or "")
+                       engine_ref=engine.ref, data_hash=dataset.source_sha256 or "",
+                       retry_of=retry_of, attempt=attempt)
         self.session.add(task)
         self.session.flush()
         self.audit.record(actor_id=actor, action="create", object_type="run_task",
                           object_id=task.id, trace_id=trace_id,
                           after={"type": task_type, "engine": engine.ref,
                                  "dataset": dataset.ref, "priority": priority,
-                                 "fingerprint": fp, "status": TASK_QUEUED})
+                                 "fingerprint": fp, "status": TASK_QUEUED,
+                                 "retry_of": retry_of, "attempt": attempt})
         self.session.flush()
         return task, False
+
+    # ---------------- RUN-07 取消与重跑 ----------------（P1-FE-11 的服务层）
+
+    def task_of(self, task_id: str) -> RunTask:
+        task = self.session.get(RunTask, task_id)
+        if task is None:
+            raise BusinessRule(f"运行不存在：{task_id}")
+        return task
+
+    def cancel_task(self, *, task_id: str, actor: str, reason: str = "",
+                    trace_id: str = "") -> RunTask:
+        """取消排队中或运行中的任务。
+
+        只认**还没结束**的任务：已完成/失败/已取消的取消请求一律报错并说明当前状态，
+        而不是默默返回成功——否则界面会显示「已取消」，实际结果还在那儿。
+        本版没有外部进程可杀，取消的真实含义是「标记终态 + 释放并发配额」，
+        该口径写进返回值与审计，不假装停掉了计算。
+        """
+        from ..gov.models import utcnow
+
+        task = self.task_of(task_id)
+        if task.status in TASK_TERMINAL:
+            raise BusinessRule(f"运行已是终态（{task.status}），不能取消")
+        if task.status not in (TASK_QUEUED, TASK_RUNNING):
+            raise BusinessRule(f"运行状态为 {task.status}，本版只支持取消排队中或运行中的任务")
+        before = task.status
+        task.status = TASK_CANCELLED
+        task.cancel_reason = reason or "未填原因"
+        task.finished_at = utcnow()
+        self.audit.record(actor_id=actor, action="cancel", object_type="run_task",
+                          object_id=task.id, reason=task.cancel_reason, trace_id=trace_id,
+                          before={"status": before}, after={"status": TASK_CANCELLED,
+                                                            "process": "仅标记终态，未中止外部进程"})
+        self._log(task, stage="取消", level="warn",
+                  message=f"运行被取消：{task.cancel_reason}",
+                  fields={"from": before, "by": actor})
+        self.session.flush()
+        return task
+
+    def retry_task(self, *, task_id: str, actor: str, trace_id: str = "") -> tuple[RunTask, bool]:
+        """按原参数新建一次尝试；原任务保持不动（可追溯「第几次跑」）。
+
+        只有失败与已取消允许重跑。已完成的任务再跑一遍没有意义，
+        真要比对请新建模型/参数，而不是盖掉一条已验证的结果。
+        """
+        parent = self.task_of(task_id)
+        if parent.status not in (TASK_FAILED, TASK_CANCELLED):
+            raise BusinessRule(f"只有失败或已取消的运行可以重跑（当前：{parent.status}）")
+        task, reused = self.submit_task(
+            project_id=parent.project_id, task_type=parent.task_type,
+            dataset_code=parent.dataset_code, dataset_version=parent.dataset_version,
+            params=dict(parent.params or {}), actor=actor,
+            engine_code=parent.engine_code, engine_version=parent.engine_version,
+            model_ref=parent.model_ref, priority=parent.priority, trace_id=trace_id,
+            retry_of=parent.id, attempt=(parent.attempt or 1) + 1)
+        self.audit.record(actor_id=actor, action="retry", object_type="run_task",
+                          object_id=task.id, reason=f"重跑自 {parent.id}",
+                          trace_id=trace_id, after={"retry_of": parent.id,
+                                                    "attempt": task.attempt,
+                                                    "status": task.status})
+        self._log(task, stage="入队", level="info",
+                  message=f"由 {parent.id} 重跑（第 {task.attempt} 次尝试）",
+                  fields={"retry_of": parent.id})
+        self.session.flush()
+        return task, reused
+
+    def events_of(self, task_id: str) -> list[dict[str, Any]]:
+        """运行日志（脱敏后的事件链）。日志与运行记录同库，按任务就能取全。"""
+        from .observability import RunLogger
+
+        self.task_of(task_id)
+        return RunLogger(self.session, self.store).timeline(task_id=task_id)
+
+    def _log(self, task: RunTask, *, stage: str, level: str, message: str,
+             fields: dict[str, Any] | None = None) -> None:
+        """日志写失败不能让取消/重跑失败（RUN-05 验收②的同一口径）。"""
+        from .observability import RunLogger
+
+        RunLogger(self.session, self.store).safe_log(
+            task_id=task.id, project_id=task.project_id, stage=stage, level=level,
+            message=message, fields=fields or {}, engine_ref=task.engine_ref or "")
 
     @staticmethod
     def _check_conflicts(task_type: str, params: dict[str, Any]) -> list[str]:

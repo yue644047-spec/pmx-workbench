@@ -13,7 +13,10 @@ from ..db import Base
 from ..gov.models import utcnow
 
 STATUS_REGISTERED, STATUS_DISABLED = "registered", "disabled"
-TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED = "排队中", "运行中", "已完成", "失败"
+TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED = "排队中", "运行中", "完成", "失败"
+# 取消是**终态**：取消后不再推进，只能重跑（重跑会新建一次尝试，原记录保持原样）。
+TASK_CANCELLED = "已取消"
+TASK_TERMINAL = (TASK_DONE, TASK_FAILED, TASK_CANCELLED)
 TASK_TYPES = ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化")
 PRIORITIES = ("生产", "验证", "探索")
 
@@ -70,3 +73,9 @@ class RunTask(Base):
     engine_ref: Mapped[str] = mapped_column(default="")
     data_hash: Mapped[str] = mapped_column(default="")
     environment_snapshot: Mapped[str] = mapped_column(default="")
+    # 生命周期：重跑产生新尝试并指回原任务；取消原因必须留下（谁取消、为什么）
+    retry_of: Mapped[str] = mapped_column(default="")
+    attempt: Mapped[int] = mapped_column(default=1)
+    cancel_reason: Mapped[str] = mapped_column(default="")
+    started_at: Mapped[datetime | None] = mapped_column(default=None)
+    finished_at: Mapped[datetime | None] = mapped_column(default=None)

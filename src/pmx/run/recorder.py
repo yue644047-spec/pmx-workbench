@@ -43,13 +43,18 @@ def record_run(session: Any, *, project_id: str, dataset_code: str, dataset_vers
     identifier = task_id or f"run-{_fingerprint(project_id, dataset_code, engine_ref)[:12]}"
     params: dict[str, Any] = {"computed": dict(computed), "diagnostics": diagnostics,
                               "diagnostics_note": diagnostics_note}
+    from ..gov.models import utcnow
+    finished = utcnow()
     task = RunTask(
         id=identifier, project_id=project_id, task_type=task_type,
         engine_code=engine_code, engine_version=engine_version or "1.0.0",
         dataset_code=dataset_code, dataset_version=dataset_version,
         params=params, priority="生产", status="完成",
         fingerprint=_fingerprint(identifier, engine_ref, dataset_code),
-        submitted_by=submitted_by, engine_ref=engine_ref)
+        submitted_by=submitted_by, engine_ref=engine_ref,
+        # 即时执行：登记时任务已经跑完，开始与结束都取当下，
+        # 这样列表里的用时是真实区间而不是 0 或负值。
+        started_at=finished, finished_at=finished)
     session.add(task)
     session.flush()
     return task

@@ -25,6 +25,9 @@ sync_playwright = playwright.sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 CONSOLE = ROOT / "apps" / "console" / "dist" / "index.html"
 
+# 服务用独立临时库，测试里要往同一个库里塞一条运行记录才能验取消/重跑。
+E2E_DATABASE: Path | None = None
+
 # CI 上不允许静默跳过：缺浏览器/缺构建就是门禁失败，而不是"这条先不算"
 REQUIRE = os.getenv("PMX_REQUIRE_E2E") == "1"
 
@@ -68,6 +71,8 @@ def served_app(tmp_path_factory):
     if not CONSOLE.exists():
         _unavailable("前端未构建：先跑 npx vite build")
     database = tmp_path_factory.mktemp("e2e") / "e2e.db"
+    global E2E_DATABASE
+    E2E_DATABASE = database
     port = _free_port()
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -303,5 +308,72 @@ def test_审计页能看到链校验结果与记录(served_app, browser):
     assert "哈希链" in status.inner_text()
     assert page.locator('[data-testid="audit-table"]').count() == 1, "审计记录表没渲染出来"
     assert page.locator('[data-testid="audit-export"]').count() == 1, "缺少导出入口"
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
+def _seed_queued_run(project_id: str, task_id: str) -> None:
+    """往服务那个临时库里塞一条排队中的运行（取消/重跑需要有东西可点）。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from pmx.run.models import RunTask
+
+    assert E2E_DATABASE is not None, "服务还没起来"
+    engine = create_engine(f"sqlite+pysqlite:///{E2E_DATABASE}", future=True)
+    try:
+        with Session(engine) as session:
+            session.add(RunTask(id=task_id, project_id=project_id, task_type="NCA",
+                                engine_code="nca", engine_version="1.0.0",
+                                dataset_code="DS-E2E", dataset_version=1, params={},
+                                priority="生产", status="排队中",
+                                fingerprint=f"fp-{task_id}", submitted_by="admin"))
+            session.commit()
+    finally:
+        engine.dispose()
+
+
+def test_运行页能取消并留下原因与日志(served_app, browser):
+    """取消不是点一下就完：必须填原因，取消后列表与日志都要能看到。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-CANCEL")
+    # 全量跑时模块库里已经有好几个项目，界面默认选哪一个不归本用例管。
+    # 所以不猜：问接口「现在选中的是哪个项目」，把运行塞进那一个。
+    selected = page.evaluate(
+        """async () => {
+            const res = await fetch('/api/v1/console/overview');
+            const body = await res.json();
+            return (body.data && body.data.project) || '';
+        }""")
+    assert selected, "概览没有选中任何项目"
+    _seed_queued_run(selected, "task-e2e-cancel")
+    # 不刷新：刷新会让概览重新挑项目，而运行页每次进入都会重新取数。
+    page.locator('[data-testid="tree-runs"]').click()
+    page.wait_for_timeout(2000)
+
+    assert page.locator('[data-testid="run-list"]').count() == 1, "运行列表没渲染"
+    assert "排队中" in page.inner_text('[data-testid="run-list"]')
+
+    page.locator('[data-testid="run-cancel"]').click()
+    page.wait_for_timeout(500)
+    # 不填原因时确认按钮应不可点：这是审计要求，不是可选项
+    assert page.locator('[data-testid="run-cancel-confirm"]').is_disabled()
+    page.locator('[data-testid="run-cancel-reason"]').fill("参数导错，重来")
+    page.locator('[data-testid="run-cancel-confirm"]').click()
+    page.wait_for_timeout(2500)
+
+    body = page.inner_text("body")
+    assert "已取消" in body
+    assert "参数导错，重来" in body
+    log_rows = page.locator('[data-testid="run-log"] tbody tr')
+    assert log_rows.count() >= 1, "取消后没有日志事件"
+    assert "取消" in log_rows.first.inner_text()
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "run-control.png"), full_page=True)
+
+    # 取消后重跑入口必须出现。不在这里真点：重跑要求原数据集仍过 QG2，
+    # 这里只塞了一条运行记录，没有配套的锁库数据集——点了必然被服务端拒。
+    # 重跑的真正语义（新尝试、序号递增、原记录不动）由 tests/test_run_control.py 覆盖。
+    assert page.locator('[data-testid="run-retry"]').count() == 1, "已取消的运行没有重跑入口"
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

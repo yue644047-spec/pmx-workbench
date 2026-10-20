@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
 
 网关口径（API-01 验收）：统一响应结构、统一错误模型（RFC 9457 `application/problem+json`）、
@@ -1693,15 +1693,72 @@ def create_app() -> FastAPI:
         '''
 
         from ..run.models import RunTask
+        from ..gov.models import utcnow as now_utc
         from sqlalchemy import select as sa_select
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id, trace_id=p.trace_id)
         require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
         rows = session.execute(sa_select(RunTask).where(RunTask.project_id == project_id).order_by(RunTask.created_at.desc()).limit(200)).scalars()
         data = []
+        queue_rank = 0
         for row in rows:
-            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or ''})
-        return {'data': data, 'meta': {'count': len(data)}}
+            elapsed = None
+            if row.started_at:
+                end = row.finished_at or now_utc()
+                elapsed = round((end - row.started_at).total_seconds(), 1)
+            position = None
+            if row.status == '排队中':
+                queue_rank += 1
+                position = queue_rank
+            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or '', 'attempt': row.attempt or 1, 'retry_of': row.retry_of or '', 'cancel_reason': row.cancel_reason or '', 'started_at': row.started_at.isoformat() if row.started_at else '', 'finished_at': row.finished_at.isoformat() if row.finished_at else '', 'elapsed_seconds': elapsed, 'queue_position': position})
+        return {'data': data, 'meta': {'count': len(data), 'queued': sum(1 for item in data if item['status'] == '排队中'), 'running': sum(1 for item in data if item['status'] == '运行中')}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/cancel')
+    def cancel_run(task_id: str, body: dict | None=None, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''取消一次运行。可取消的只有排队中与运行中，理由必填。
+
+        口径：本版取消 = 标记终态 + 释放并发配额，**不会中止外部进程**
+        （引擎任务在提交时同步执行，没有可杀的长驻进程）。这句话也写进审计，
+        免得有人以为「点了取消就真的停住了计算」。
+        '''
+
+        from ..run.service import RunService
+        gov = GovernanceService(session)
+        task = RunService(session, default_store()).task_of(task_id)
+        gov.check(user_id=p.user_id, capability='run.task.submit', project_id=task.project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=task.project_id, trace_id=p.trace_id)
+        reason = ((body or {}).get('reason') or '').strip()
+        if not reason:
+            raise BusinessRule('取消运行必须填写原因（审计里要能回答「谁为什么停的」）')
+        task = RunService(session, default_store()).cancel_task(task_id=task_id, actor=p.user_id, reason=reason, trace_id=p.trace_id)
+        return {'data': {'task_id': task.id, 'status': task.status, 'cancel_reason': task.cancel_reason, 'note': '已标记终态并释放配额；未中止外部进程'}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/retry', status_code=201)
+    def retry_run(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''按原参数重跑：新建一次尝试，原记录原样保留。'''
+
+        from ..run.service import RunService
+        gov = GovernanceService(session)
+        service = RunService(session, default_store())
+        parent = service.task_of(task_id)
+        gov.check(user_id=p.user_id, capability='run.task.submit', project_id=parent.project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=parent.project_id, trace_id=p.trace_id)
+        task, reused = service.retry_task(task_id=task_id, actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'task_id': task.id, 'status': task.status, 'attempt': task.attempt, 'retry_of': task.retry_of, 'reused': reused}}
+
+    @app.get(f'/api/{API_VERSION}/run/tasks/{{task_id}}/events')
+    def run_events(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''运行日志：按任务取完整事件链（已脱敏）。空日志返回空列表并说明原因。'''
+
+        from ..run.service import RunService
+        gov = GovernanceService(session)
+        task = RunService(session, default_store()).task_of(task_id)
+        gov.check(user_id=p.user_id, capability='run.task.read', project_id=task.project_id, trace_id=p.trace_id)
+        events = RunService(session, default_store()).events_of(task_id=task_id)
+        meta = {'count': len(events), 'status': task.status, 'current_stage': events[-1]['stage'] if events else ''}
+        if not events:
+            meta['reason'] = '这次运行还没有日志事件（提交、入队、取消、重跑都会写入；引擎侧未接入则只有平台事件）'
+        return {'data': events, 'meta': meta}
 
     @app.get(f'/api/{API_VERSION}/run/tasks/{{task_id}}/diagnostics')
     def run_diagnostics(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
