@@ -15,6 +15,10 @@ from ..gov.models import utcnow
 STATE_DRAFT, STATE_REVIEW, STATE_APPROVED = "草稿", "待复核", "已批准"
 STATE_STALE, STATE_ARCHIVED = "已过期", "已归档"
 
+# 报告模板（REP-01）：版本只增不改，生效版本每 code 只有一个
+TPL_DRAFT, TPL_REVIEWED, TPL_EFFECTIVE, TPL_RETIRED = "草稿", "已复核", "生效", "已替代"
+TPL_STATES = (TPL_DRAFT, TPL_REVIEWED, TPL_EFFECTIVE, TPL_RETIRED)
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}-{hashlib.sha256(f'{prefix}{utcnow()}'.encode()).hexdigest()[:12]}"
@@ -42,6 +46,33 @@ class Report(Base):
     @property
     def ref(self) -> str:
         return f"{self.id}@{self.version}"
+
+
+class ReportTemplate(Base):
+    """报告模板（REP-01）：版本只增不改，改结构只能另存新版本。
+
+    `sections` 是章节骨架，例如 [{"title": "摘要", "hint": "一段话"}...]。
+    同一 code 允许多个版本共存，但**同时只有一个「生效」**；发布新版本会把
+    旧版本标为「已替代」，已生成的历史报告仍指向它当时用的版本。
+    """
+
+    __tablename__ = "rep_template"
+
+    id: Mapped[str] = mapped_column(primary_key=True, default=lambda: new_id("tpl"))
+    project_id: Mapped[str] = mapped_column(index=True)
+    code: Mapped[str] = mapped_column(index=True)
+    name: Mapped[str] = mapped_column(default="")
+    version: Mapped[int] = mapped_column(default=1)
+    sections: Mapped[list] = mapped_column(JSON, default=list)
+    state: Mapped[str] = mapped_column(default=TPL_DRAFT, index=True)
+    author: Mapped[str] = mapped_column(default="")
+    reviewer: Mapped[str] = mapped_column(default="")
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(default=None)
+
+    @property
+    def ref(self) -> str:
+        return f"{self.code}@{self.version}"
 
 
 class ArchivePackage(Base):

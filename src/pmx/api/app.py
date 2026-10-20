@@ -625,10 +625,69 @@ def create_app() -> FastAPI:
 
     @app.get(f'/api/{API_VERSION}/rep/reports/{{report_id}}')
     def get_report(report_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''报告详情（预览用）：取值、溯源、章节与 AI 定稿状态一次给全。
+
+        界面上「审批」必须能先看到内容；只给 values 与 provenance 时，
+        章节与未定稿的 AI 段落是隐形的，批准人等于在盲签。
+        '''
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='rep.report.read', trace_id=p.trace_id)
         report = ReportService(session, default_store()).get(report_id)
-        return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state, 'values': report.values, 'provenance': report.provenance}}
+        ai_sections = [s for s in report.sections if s.get('ai_drafted')]
+        return {'data': {
+            'report_id': report.id, 'version': report.version, 'state': report.state,
+            'template_version': report.template_version, 'author': report.author,
+            'source_run_id': report.source_run_id, 'supersedes': report.supersedes,
+            'content_hash': report.content_hash,
+            'created_at': report.created_at.isoformat() if report.created_at else '',
+            'values': report.values, 'provenance': report.provenance,
+            'sections': report.sections,
+            'ai_sections': len(ai_sections),
+            'ai_pending': sum(1 for s in ai_sections if not s.get('finalized')),
+        }}
+
+    @app.get(f'/api/{API_VERSION}/rep/reports/{{report_id}}/diff')
+    def diff_report(report_id: str, against: str=Query(...), session=Depends(session_dep),
+                    p: Principal=Depends(principal)):
+        '''版本 diff：`against` 可给版本号或另一份报告 ID。
+
+        只回答「哪些字段变了、章节有没有变」，不做语义判断——
+        哪个变化需要重新审批，由审批人看内容决定，不由工具替他决定。
+        '''
+        from ..rep.models import Report
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.read', trace_id=p.trace_id)
+        service = ReportService(session, default_store())
+        current = service.get(report_id)
+        require_project_member(gov, user_id=p.user_id, project_id=current.project_id,
+                               trace_id=p.trace_id)
+        if against.isdigit():
+            base = next((row for row in service.versions(project_id=current.project_id)
+                         if row.version == int(against)), None)
+        else:
+            base = session.get(Report, against)
+        if base is None or base.project_id != current.project_id:
+            raise BusinessRule('对比基准不存在，或不属于同一个项目')
+        fields = []
+        for field in sorted(set(base.values) | set(current.values)):
+            if field not in base.values:
+                change = 'added'
+            elif field not in current.values:
+                change = 'removed'
+            else:
+                change = 'same' if base.values[field] == current.values[field] else 'changed'
+            fields.append({'field': field, 'base': base.values.get(field),
+                           'current': current.values.get(field), 'change': change})
+        return {'data': {
+            'base': base.ref, 'current': current.ref,
+            'template': {'base': base.template_version,
+                         'current': current.template_version,
+                         'changed': base.template_version != current.template_version},
+            'fields': fields,
+            'changed_count': sum(1 for item in fields if item['change'] != 'same'),
+            'sections': {'base': len(base.sections), 'current': len(current.sections),
+                         'changed': base.sections != current.sections},
+        }}
 
     @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/approve')
     def approve_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -643,6 +702,74 @@ def create_app() -> FastAPI:
         gov.check(user_id=p.user_id, capability='rep.report.archive', trace_id=p.trace_id)
         package = ReportService(session, default_store()).archive(report_id=report_id, actor=p.user_id, reviewer=body['reviewer'], approver=body['approver'], expected_hash=body.get('expected_hash'), trace_id=p.trace_id)
         return {'data': {'package_id': package.id, 'object_key': package.object_key, 'content_hash': package.content_hash, 'size': package.size}}
+
+    @app.get(f'/api/{API_VERSION}/rep/templates')
+    def list_templates(project_id: str=Query(...), session=Depends(session_dep),
+                       p: Principal=Depends(principal)):
+        '''报告模板版本列表（REP-01）。读用报告读权限，写/复核/生效各自独立能力位。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.read', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        from ..rep.templates import TemplateService
+        rows = TemplateService(session).list(project_id=project_id)
+        meta_allow = {}
+        for name, capability in (('can_write', 'rep.template.write'),
+                                 ('can_review', 'rep.template.review'),
+                                 ('can_publish', 'rep.template.publish')):
+            meta_allow[name] = gov.is_allowed(user_id=p.user_id, capability=capability,
+                                              project_id=project_id)
+        return {'data': [{'template_id': row.id, 'ref': row.ref, 'code': row.code,
+                          'name': row.name, 'version': row.version, 'state': row.state,
+                          'sections': row.sections, 'author': row.author,
+                          'reviewer': row.reviewer,
+                          'published_at': row.published_at.isoformat() if row.published_at else ''}
+                         for row in rows],
+                'meta': {'count': len(rows), **meta_allow}}
+
+    @app.post(f'/api/{API_VERSION}/rep/templates', status_code=201)
+    def draft_template(body: dict[str, Any], session=Depends(session_dep),
+                       p: Principal=Depends(principal)):
+        '''起草模板新版本：结构改动只能新增版本，已生效版本不被就地修改。'''
+        gov = GovernanceService(session)
+        project_id = str(body.get('project_id', ''))
+        gov.check(user_id=p.user_id, capability='rep.template.write', project_id=project_id,
+                  trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        from ..rep.templates import TemplateService
+        template = TemplateService(session).draft(
+            project_id=project_id, code=body.get('code', ''), name=body.get('name', ''),
+            sections=body.get('sections', []), actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'template_id': template.id, 'ref': template.ref,
+                         'version': template.version, 'state': template.state}}
+
+    @app.post(f'/api/{API_VERSION}/rep/templates/{{template_id}}/review')
+    def review_template(template_id: str, session=Depends(session_dep),
+                        p: Principal=Depends(principal)):
+        from ..rep.templates import TemplateService
+        service = TemplateService(session)
+        template = service.get(template_id)
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.template.review',
+                  project_id=template.project_id, trace_id=p.trace_id)
+        template = service.review(template_id=template_id, reviewer=p.user_id,
+                                  trace_id=p.trace_id)
+        return {'data': {'template_id': template.id, 'ref': template.ref,
+                         'state': template.state}}
+
+    @app.post(f'/api/{API_VERSION}/rep/templates/{{template_id}}/publish')
+    def publish_template(template_id: str, session=Depends(session_dep),
+                         p: Principal=Depends(principal)):
+        from ..rep.templates import TemplateService
+        service = TemplateService(session)
+        template = service.get(template_id)
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.template.publish',
+                  project_id=template.project_id, trace_id=p.trace_id)
+        template = service.publish(template_id=template_id, actor=p.user_id,
+                                   trace_id=p.trace_id)
+        return {'data': {'template_id': template.id, 'ref': template.ref,
+                         'state': template.state}}
 
     @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/preview')
     def preview_dataset(dataset_code: str, body: dict[str, Any] | None=None, session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1044,7 +1171,20 @@ def create_app() -> FastAPI:
         from ..rep.models import Report
         from sqlalchemy import select as sa_select
         rows = list(session.execute(sa_select(Report).where(Report.project_id == project_id).order_by(Report.version)).scalars())
-        return {'data': [{'report_id': r.id, 'version': r.version, 'state': r.state, 'content_hash': r.content_hash, 'supersedes': r.supersedes, 'approved_at': r.approved_at.isoformat() if r.approved_at else '', 'fields': len({}), 'ai_sections': sum((1 for s in [] if s.get('ai_drafted')))} for r in rows if r.values if r.sections]}
+        # 早先这里的 fields / ai_sections 是常量 0（空集合与空列表各算了一遍），
+        # 界面上「AI 起草段落」永远显示 0——审批人因此看不到未定稿的段落。
+        # 另外不要再按「有 values 且有 sections」过滤：没有章节的报告也是合法报告。
+        return {'data': [{'report_id': r.id, 'version': r.version, 'state': r.state,
+                          'content_hash': r.content_hash, 'supersedes': r.supersedes,
+                          'template_version': r.template_version, 'author': r.author,
+                          'source_run_id': r.source_run_id,
+                          'created_at': r.created_at.isoformat() if r.created_at else '',
+                          'approved_at': r.approved_at.isoformat() if r.approved_at else '',
+                          'fields': len(r.values),
+                          'ai_sections': sum(1 for s in r.sections if s.get('ai_drafted')),
+                          'ai_pending': sum(1 for s in r.sections
+                                            if s.get('ai_drafted') and not s.get('finalized'))}
+                         for r in rows]}
 
     @app.post(f'/api/{API_VERSION}/ana/nlme/fit')
     def nlme_fit(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):

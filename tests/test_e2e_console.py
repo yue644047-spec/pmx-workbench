@@ -362,6 +362,31 @@ def _seed_queued_run(project_id: str, task_id: str) -> None:
         engine.dispose()
 
 
+def test_报告屏能起草模板并看到版本(served_app, browser):
+    """报告模板是版本化对象：界面要能起草，并把版本与状态显示出来。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-TPL")
+    page.locator(".pmx-ws__node", has_text="P-E2E-TPL 冒烟项目").first.click()
+    page.wait_for_timeout(1500)
+    page.locator('[data-testid="tree-report"]').click()
+    page.wait_for_timeout(2500)
+
+    assert page.locator('[data-testid="template-draft"]').count() == 1, "模板起草入口缺失"
+    page.locator('[data-testid="template-draft-submit"]').click()
+    page.wait_for_timeout(2500)
+
+    table = page.locator('[data-testid="template-list"]')
+    assert table.count() == 1, "模板列表没渲染"
+    body = table.inner_text()
+    assert "PMX-REPORT" in body and "v1" in body and "草稿" in body
+    # 还没有报告时也要能进模板区，而不是整屏空白
+    assert "还没有报告" in page.inner_text("body")
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "report.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def _seed_parameter_estimate() -> None:
     """塞一条「已验证引擎支撑」的参数估计，供参数库屏与初值确认流程用。"""
     from sqlalchemy import create_engine, select

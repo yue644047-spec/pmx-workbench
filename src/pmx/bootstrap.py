@@ -123,6 +123,14 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("rep.report.approve", "批准人"),
     ("rep.report.archive", "系统管理员"),
     ("rep.report.archive", "数据管理员"),
+    # 报告模板（REP-01）：起草与复核分开，复核通过后才能生效；
+    # 模板决定报告长什么样，所以不跟「能写报告」共用一个能力位
+    ("rep.template.write", "系统管理员"),
+    ("rep.template.write", "建模科学家"),
+    ("rep.template.review", "系统管理员"),
+    ("rep.template.review", "审阅人"),
+    ("rep.template.publish", "系统管理员"),
+    ("rep.template.publish", "审阅人"),
     # 注册申报（S2 收口）：ADaM 构建与申报包
     # 只给「建模科学家」和「系统管理员」构建权：申报包一旦流出，内容就代表公司口径
     ("reg.package.build", "系统管理员"),
