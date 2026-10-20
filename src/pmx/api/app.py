@@ -666,6 +666,73 @@ def create_app() -> FastAPI:
             return {'data': service.trace_up(project_id=project_id, ref=ref, actor=p.user_id, trace_id=p.trace_id)}
         return {'data': service.trace_down(project_id=project_id, ref=ref, actor=p.user_id, trace_id=p.trace_id)}
 
+    @app.get(f'/api/{API_VERSION}/ext/scans')
+    def list_scans(project_id: str=Query(...), status: str=Query(default=''),
+                   session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''待复核队列：按项目列出抽取任务，带待处理字段数与最低置信度。
+
+        识别结果没有人工确认入口，等于白做——这张表就是那个入口。
+        低置信度优先是服务端的排序口径，界面不要再自己排一遍。
+        '''
+        from sqlalchemy import select as sa_select
+        from ..ext.scan import BACKLOG_THRESHOLD, ExtractionField, ExtractionJob, ExtractionService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.scan.review',
+                  project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+        query = sa_select(ExtractionJob).where(ExtractionJob.project_id == project_id)
+        if status:
+            query = query.where(ExtractionJob.status == status)
+        jobs = list(session.execute(
+            query.order_by(ExtractionJob.created_at.desc())).scalars())
+        counts: dict[str, dict[str, int]] = {}
+        for field in session.execute(sa_select(ExtractionField)).scalars():
+            bucket = counts.setdefault(field.job_id, {'total': 0, 'pending': 0})
+            bucket['total'] += 1
+            if field.status == '待复核':
+                bucket['pending'] += 1
+        pending_total = sum(bucket['pending'] for bucket in counts.values())
+        return {'data': [{'job_id': job.id, 'status': job.status,
+                          'document_type': job.document_type,
+                          'data_class': job.data_class,
+                          'initiator': job.initiator,
+                          'recognizer': job.recognizer_version,
+                          'min_confidence': job.min_confidence,
+                          'created_at': job.created_at.isoformat(),
+                          'fields': counts.get(job.id, {'total': 0, 'pending': 0})}
+                         for job in jobs],
+                # 只读计数，不在这里落告警行：GET 不该有副作用。
+                # 真正的告警由调度任务调 backlog_alert() 写。
+                'meta': {'count': len(jobs), 'pending_fields': pending_total,
+                         'backlog_threshold': BACKLOG_THRESHOLD,
+                         'over_threshold': pending_total > BACKLOG_THRESHOLD}}
+
+    @app.get(f'/api/{API_VERSION}/ext/scans/{{job_id}}')
+    def scan_detail(job_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''任务明细：字段按置信度从低到高排，低置信度的先看。'''
+        from ..ext.scan import ExtractionService
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ext.scan.review', trace_id=p.trace_id)
+        service = ExtractionService(session, default_store())
+        job = service.get_job(job_id)
+        require_project_member(gov, user_id=p.user_id, project_id=job.project_id,
+                               trace_id=p.trace_id)
+        fields = sorted(service.fields_of(job_id), key=lambda row: row.confidence)
+        return {'data': {'job': {'job_id': job.id, 'project_id': job.project_id,
+                                 'status': job.status, 'document_type': job.document_type,
+                                 'initiator': job.initiator, 'data_class': job.data_class,
+                                 'recognizer': job.recognizer_version,
+                                 'min_confidence': job.min_confidence,
+                                 'created_at': job.created_at.isoformat()},
+                         'fields': [{'field_id': row.id, 'name': row.name,
+                                     'value': row.value, 'confidence': row.confidence,
+                                     'unit': row.unit, 'status': row.status,
+                                     'decided_value': row.decided_value,
+                                     'decided_by': row.decided_by,
+                                     'anchor': row.anchor,
+                                     'conflict_group': row.conflict_group}
+                                    for row in fields]}}
+
     @app.post(f'/api/{API_VERSION}/ext/scans', status_code=201)
     def submit_scan(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)
@@ -1543,7 +1610,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

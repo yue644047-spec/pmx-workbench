@@ -12,6 +12,7 @@ export const TREE = [
   { key: "datasets", label: "我的数据", group: "我的东西" },
   { key: "intake", label: "处理新文件（论文/数据）", group: "我的东西" },
   { key: "mapping", label: "导入映射", group: "我的东西" },
+  { key: "ocr", label: "识别复核", group: "我的东西" },
   { key: "nlme", label: "算参数", group: "算一算" },
   { key: "runs", label: "算过的结果", group: "算一算" },
   { key: "models", label: "模型（高级）", group: "算一算" },

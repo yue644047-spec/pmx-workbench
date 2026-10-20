@@ -23,6 +23,7 @@ import AuditView from "./AuditView.jsx";
 import MappingView from "./MappingView.jsx";
 import UsersView from "./UsersView.jsx";
 import ExportView from "./ExportView.jsx";
+import OcrView from "./OcrView.jsx";
 import EngineView from "./EngineView.jsx";
 import ReportView from "./ReportView.jsx";
 import ReproduceView from "./ReproduceView.jsx";
@@ -286,6 +287,7 @@ export default function App() {
       {/* mapping / export 自己带「先选项目」的兜底，所以无条件渲染；
           再加 overview?.project 守卫会把兜底也挡掉，变成整片空白。 */}
       {tab === "mapping" && <MappingView projectId={overview?.project || ""} />}
+      {tab === "ocr" && <OcrView projectId={overview?.project || ""} />}
       {overview?.project && tab === "nlme" && <NlmeView projectId={overview.project} />}
       {overview?.project && tab === "quality" && <QualityView projectId={overview.project} />}
       {tab === "audit" && <AuditView />}

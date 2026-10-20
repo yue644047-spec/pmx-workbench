@@ -225,6 +225,21 @@ def test_模型库页能打开(served_app, browser):
     page.close()
 
 
+def test_识别复核页有空态说明(served_app, browser):
+    """没有待复核任务时要说清任务从哪来，而不是给一张空表。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-OCR")
+    page.locator('[data-testid="tree-ocr"]').click()
+    page.wait_for_timeout(1500)
+    body = page.inner_text("body")
+    assert "识别复核" in body
+    assert "还没有待复核任务" in body
+    assert "积压阈值" in page.inner_text('[data-testid="ocr-backlog"]')
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def test_导出数据页有空态与台账入口(served_app, browser):
     """导出屏：没有可导出的数据集时要说清楚，而不是给一个空表。"""
     page = browser.new_page(viewport={"width": 1400, "height": 900})
