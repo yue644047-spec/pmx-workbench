@@ -406,6 +406,29 @@ def create_app() -> FastAPI:
                                  'attachment; filename="audit-trail.csv"'})
 
 
+    @app.post(f'/api/{API_VERSION}/gov/audit/checks')
+    def run_audit_check(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''执行一次审计链例行校验并留痕。
+
+        与 `GET /gov/audit` 的区别：那个接口只是「顺手算一下当前链」，不留检查记录；
+        这里是一次**可追溯的例行检查**——谁查的、何时查的、查了多少条、结果如何。
+        '''
+        from ..gov.audit_check import run_check
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
+        return {'data': run_check(session, actor=p.user_id, trace_id=p.trace_id)}
+
+    @app.get(f'/api/{API_VERSION}/gov/audit/checks')
+    def list_audit_checks(limit: int=Query(default=20, le=100),
+                          session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''历史校验记录（时间倒序）。这个 GET 不触发校验，避免刷页面就多一条记录。'''
+        from ..gov.audit_check import recent_checks
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.audit.read', trace_id=p.trace_id)
+        rows = recent_checks(session, limit=limit)
+        return {'data': rows,
+                'meta': {'count': len(rows), 'latest': rows[0] if rows else None}}
+
     @app.post(f'/api/{API_VERSION}/prj/projects', status_code=201)
     def create_project(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         prj = ProjectService(session)

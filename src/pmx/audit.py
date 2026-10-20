@@ -33,7 +33,9 @@ ACTIONS = ("create", "read", "update", "delete", "export", "sign", "authorize",
            # 引擎调度也是一次需要留痕的动作：谁在何时、用哪个引擎、跑了什么任务
            "engine.dispatch",
            # 取消与重跑：审计要能单独筛出来，而不是混在 update 里
-           "cancel", "retry")
+           "cancel", "retry",
+           # 审计链例行校验：合规检查本身也要能被筛出来
+           "verify")
 
 
 class AuditImmutable(PlatformError):

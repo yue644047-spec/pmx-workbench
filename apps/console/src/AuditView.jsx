@@ -44,8 +44,19 @@ export default function AuditView() {
   const [applied, setApplied] = useState(EMPTY_FILTERS);
   const [rows, setRows] = useState(null);
   const [meta, setMeta] = useState(null);
+  const [checks, setChecks] = useState(null);
+  const [checkNotice, setCheckNotice] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  const loadChecks = useCallback(async () => {
+    const response = await fetch("/api/v1/gov/audit/checks", { headers: authHeaders() });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(`${body.code || response.status}：${body.detail || response.statusText}`);
+    }
+    setChecks(body.data || []);
+  }, []);
 
   const load = useCallback(async (current) => {
     setBusy(true);
@@ -69,6 +80,32 @@ export default function AuditView() {
   }, []);
 
   useEffect(() => { load(applied); }, [applied, load]);
+  useEffect(() => { loadChecks().catch((err) => setError(err.message)); }, [loadChecks]);
+
+  const runCheck = async () => {
+    setBusy(true);
+    setError(null);
+    setCheckNotice(null);
+    try {
+      const response = await fetch("/api/v1/gov/audit/checks", {
+        method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(`${body.code || response.status}：${body.detail || response.statusText}`);
+      }
+      const result = body.data || {};
+      setCheckNotice(result.ok
+        ? `校验完成：链完整，检查 ${result.checked_events} 条（${result.duration_ms} ms）`
+        : `校验完成：链在 seq ${result.broken_seq} 断开（检查 ${result.checked_events} 条）`);
+      await loadChecks();
+      await load(applied);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const apply = () => setApplied({ ...filters });
 
@@ -145,6 +182,50 @@ export default function AuditView() {
           <span className="pmx-muted">{`共 ${meta.count} 条（最多显示 500 条）`}</span>
         </p>
       )}
+
+      <div className="pmx-audit__check" data-testid="audit-check-panel">
+        <h3>例行校验</h3>
+        <p className="pmx-muted">
+          链完整性不只看「现在断没断」，还要留下谁在何时查过。点「立即校验」会写一条
+          audit_check 审计记录；下方列表来自这些记录，刷页面不会新增。
+        </p>
+        <div className="pmx-actions">
+          <Button size="sm" disabled={busy} onClick={runCheck}
+                  data-testid="audit-verify">立即校验</Button>
+        </div>
+        {checkNotice && (
+          <p className="pmx-status-line" data-testid="audit-check-latest">{checkNotice}</p>
+        )}
+        {checks && checks.length === 0 && (
+          <p className="pmx-empty">还没有例行校验记录。第一次校验后这里会出现结果。</p>
+        )}
+        {checks && checks.length > 0 && (
+          <div className="pmx-table-wrap">
+            <table className="pmx-table" data-testid="audit-checks">
+              <thead>
+                <tr><th>时间</th><th>执行人</th><th>结果</th><th>检查条数</th><th>耗时</th></tr>
+              </thead>
+              <tbody>
+                {checks.map((item) => (
+                  <tr key={item.seq} className="pmx-row">
+                    <td className="pmx-mono">{shortTime(item.checked_at)}</td>
+                    <td className="pmx-mono">{item.actor}</td>
+                    <td>
+                      {item.ok
+                        ? <Tag type="green" size="sm">完整</Tag>
+                        : <Tag type="red" size="sm">{`断链 @${item.broken_seq}`}</Tag>}
+                    </td>
+                    <td className="pmx-mono">{item.checked_events ?? "—"}</td>
+                    <td className="pmx-mono">
+                      {item.duration_ms != null ? `${item.duration_ms} ms` : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       {!rows && <div className="pmx-loading"><InlineLoading description="读取审计记录…" /></div>}
 

@@ -314,6 +314,14 @@ def test_审计页能看到链校验结果与记录(served_app, browser):
     assert "哈希链" in status.inner_text()
     assert page.locator('[data-testid="audit-table"]').count() == 1, "审计记录表没渲染出来"
     assert page.locator('[data-testid="audit-export"]').count() == 1, "缺少导出入口"
+
+    # 例行校验：点一次要真的留下记录，而不是只弹一句提示
+    assert page.locator('[data-testid="audit-verify"]').count() == 1, "缺少立即校验入口"
+    page.locator('[data-testid="audit-verify"]').click()
+    page.wait_for_selector('[data-testid="audit-check-latest"]', timeout=15000)
+    assert "校验完成" in page.inner_text('[data-testid="audit-check-latest"]')
+    assert page.locator('[data-testid="audit-checks"] tbody tr').count() >= 1, "校验历史没出现"
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "audit.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
 
