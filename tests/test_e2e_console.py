@@ -212,6 +212,24 @@ def test_运行列表页能打开(served_app, browser):
     page.close()
 
 
+def test_质量门页列出八道门与状态(served_app, browser):
+    """看不见的门会被忘掉：八道门必须全部列出来，未开始的也要在。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-GATES")
+    page.locator('[data-testid="tree-gates"]').click()
+    page.wait_for_timeout(1500)
+    table = page.locator('[data-testid="gate-overview"]')
+    assert table.count() == 1, "质量门表没渲染出来"
+    body = table.inner_text()
+    for gate in ("QG0", "QG2", "QG5", "QG7"):
+        assert gate in body, f"缺少 {gate}"
+    assert "未开始" in body
+    assert "已放行 0 / 8" in page.inner_text('[data-testid="gate-summary"]')
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+
 def test_模型库页能打开(served_app, browser):
     page = browser.new_page(viewport={"width": 1400, "height": 900})
     errors = _login(page, served_app)

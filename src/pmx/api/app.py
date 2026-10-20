@@ -975,6 +975,60 @@ def create_app() -> FastAPI:
                               'coverage': item.coverage} for item in check.bins],
                     'notes': check.notes}}}
 
+    @app.get(f'/api/{API_VERSION}/gov/quality/overview')
+    def quality_overview(project_id: str=Query(...), session=Depends(session_dep),
+                         p: Principal=Depends(principal)):
+        '''每道质量门：判据、当前状态、缺什么、最近一次动作。
+
+        链路条只回答「到没到」，卡住的人真正想知道的是「缺哪一条证据、谁退回来的」。
+        这里一次把八道门摊开，空的门也列出来——看不见的门会被忘掉。
+        '''
+        from sqlalchemy import select as sa_select
+        from ..dat.models import DatasetVersion
+        from ..gov.quality import GATES, GateRecord
+        from ..rep.models import Report
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='gov.gate.read',
+                  project_id=project_id, trace_id=p.trace_id)
+        require_project_member(gov, user_id=p.user_id, project_id=project_id, trace_id=p.trace_id)
+
+        object_ids = {project_id}
+        object_ids.update(row.ref for row in session.execute(
+            sa_select(DatasetVersion).where(DatasetVersion.project_id == project_id)).scalars())
+        object_ids.update(row.ref for row in session.execute(
+            sa_select(Report).where(Report.project_id == project_id)).scalars())
+
+        records = list(session.execute(
+            sa_select(GateRecord).where(GateRecord.object_id.in_(object_ids))).scalars())
+        by_gate: dict[str, list] = {}
+        for record in records:
+            by_gate.setdefault(record.gate, []).append(record)
+
+        data = []
+        for gate, meta in GATES.items():
+            rows = sorted(by_gate.get(gate, []),
+                          key=lambda row: row.updated_at or row.created_at, reverse=True)
+            released = [row for row in rows if row.state == '已放行']
+            latest = rows[0] if rows else None
+            data.append({
+                'gate': gate,
+                'name': meta['name'],
+                'criteria': list(meta['criteria']),
+                'state': '已放行' if released else (latest.state if latest else '未开始'),
+                'released': len(released),
+                'records': len(rows),
+                'missing': list(latest.missing) if latest else [],
+                'evidence': dict(latest.evidence) if latest else {},
+                'history': list(latest.opinions[-5:]) if latest else [],
+                'object': (f'{latest.object_type}:{latest.object_id}@{latest.object_version}'
+                           if latest else ''),
+                'updated_at': latest.updated_at.isoformat() if latest and latest.updated_at else '',
+            })
+        return {'data': data,
+                'meta': {'project_id': project_id, 'total': len(data),
+                         'released': sum(1 for item in data if item['state'] == '已放行')}}
+
     @app.get(f'/api/{API_VERSION}/gov/quality/records')
     def quality_records(project_id: str=Query(...), gate: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''返回该项目的质量门记录与对应签署，供「四眼与签署」一屏展示。
@@ -1610,7 +1664,7 @@ def create_app() -> FastAPI:
             raise Unauthenticated('令牌无效或已登出')
         return {'data': {'logged_out': True}}
 
-    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
+    MODULE_CAPABILITIES = {'intake': 'ana.explore', 'chain': 'dat.dataset.read', 'datasets': 'dat.dataset.read', 'mapping': 'ext.mapping.write', 'ocr': 'ext.scan.review', 'nlme': 'ana.nca.run', 'runs': 'run.task.read', 'models': 'mod.param.read', 'report': 'rep.report.read', 'gates': 'gov.gate.read', 'export': 'dat.dataset.export', 'reproduce': 'ana.explore', 'quality': 'gov.gate.read', 'audit': 'gov.audit.read', 'users': 'gov.user.read', 'engine': 'run.task.read'}
     @app.get(f'/api/{API_VERSION}/console/navigation')
     def console_navigation(project_id: str=Query(default=''), session=Depends(session_dep), p: Principal=Depends(principal)):
         '''告诉前端「这个人能看到哪些入口」。

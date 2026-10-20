@@ -28,13 +28,14 @@ def allowed_keys(client, user_id: str) -> list[str]:
 def test_管理员能看到全部入口(client):
     keys = allowed_keys(client, "admin")
     assert set(keys) == {"intake", "chain", "datasets", "mapping", "ocr", "nlme", "runs",
-                         "models", "report", "export", "reproduce", "quality", "audit",
-                         "users", "engine"}
+                         "models", "report", "gates", "export", "reproduce", "quality",
+                         "audit", "users", "engine"}
 
 
 def test_审阅人只看得到报告与质量门(client):
+    # 质量门总览与「谁签过字」共用 gov.gate.read：审阅人两屏都该看得到
     keys = allowed_keys(client, "compliance.officer")
-    assert set(keys) == {"report", "quality"}
+    assert set(keys) == {"report", "quality", "gates"}
 
 
 def test_审计员能看到审计入口(client):

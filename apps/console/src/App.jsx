@@ -24,6 +24,7 @@ import MappingView from "./MappingView.jsx";
 import UsersView from "./UsersView.jsx";
 import ExportView from "./ExportView.jsx";
 import OcrView from "./OcrView.jsx";
+import GatesView from "./GatesView.jsx";
 import EngineView from "./EngineView.jsx";
 import ReportView from "./ReportView.jsx";
 import ReproduceView from "./ReproduceView.jsx";
@@ -290,6 +291,7 @@ export default function App() {
       {tab === "ocr" && <OcrView projectId={overview?.project || ""} />}
       {overview?.project && tab === "nlme" && <NlmeView projectId={overview.project} />}
       {overview?.project && tab === "quality" && <QualityView projectId={overview.project} />}
+      {tab === "gates" && <GatesView projectId={overview?.project || ""} />}
       {tab === "audit" && <AuditView />}
       {tab === "users" && <UsersView projects={overview?.projects || []} />}
       {tab === "engine" && <EngineView />}
