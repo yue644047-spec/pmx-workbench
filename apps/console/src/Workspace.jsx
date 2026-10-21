@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+﻿import React, { useMemo, useState } from "react";
 import { Tag } from "@carbon/react";
 
 // 工作区外壳：按定量药理专业软件的惯例组织
@@ -18,6 +18,7 @@ export const TREE = [
   { key: "models", label: "模型（高级）", group: "算一算" },
   { key: "compare", label: "模型比较", group: "算一算" },
   { key: "params", label: "参数库", group: "算一算" },
+  { key: "simulate", label: "剂量方案模拟", group: "算一算" },
   { key: "reproduce", label: "照论文重算一遍", group: "算一算" },
   { key: "report", label: "报告", group: "交付" },
   { key: "gates", label: "质量门", group: "交付" },

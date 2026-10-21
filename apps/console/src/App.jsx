@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+﻿import React, { useEffect, useState } from "react";
 import {
   Button,
   InlineLoading,
@@ -31,6 +31,7 @@ import ReproduceView from "./ReproduceView.jsx";
 import Workspace from "./Workspace.jsx";
 import IntakeView from "./IntakeView.jsx";
 import RunView from "./RunView.jsx";
+import SimulationView from "./SimulationView.jsx";
 import ModelView from "./ModelView.jsx";
 import ParamsView from "./ParamsView.jsx";
 import ProjectView from "./ProjectView.jsx";
@@ -289,6 +290,7 @@ export default function App() {
       {overview?.project && tab === "models" && <ModelView projectId={overview.project} />}
 
       {tab === "params" && <ParamsView />}
+      {tab === "simulate" && <SimulationView />}
       {overview?.project && tab === "compare" && <ModelCompareView projectId={overview.project} />}
 
       {overview?.project && tab === "runs" && <RunView projectId={overview.project} />}

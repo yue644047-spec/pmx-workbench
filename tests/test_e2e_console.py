@@ -722,3 +722,23 @@ def test_运行页能把排队任务真正执行掉(served_app, browser):
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "run-dispatch.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
+
+def test_剂量方案模拟能比较两个方案并给达标概率(served_app, browser):
+    """模拟屏必须跑真引擎：表格有两个方案、达标概率是数字、曲线来自返回结果。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 1000})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-SIM")
+    page.locator('[data-testid="tree-simulate"]').click()
+    page.wait_for_timeout(1500)
+    assert page.locator('[data-testid="sim-empty"]').count() == 1, "初始空态没出现"
+
+    page.locator('[data-testid="sim-run"]').click()
+    page.wait_for_selector('[data-testid="sim-table"]', timeout=30000)
+    rows = page.locator('[data-testid="sim-table"] tbody tr')
+    assert rows.count() == 2, "两个方案没有并列展示"
+    assert page.locator('[data-testid="sim-chart"]').count() == 1, "曲线没画出来"
+    pta_text = page.locator('[data-testid="sim-pta"]').first.inner_text()
+    assert pta_text.strip().endswith("%"), f"达标概率不是百分比：{pta_text}"
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "simulation.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()

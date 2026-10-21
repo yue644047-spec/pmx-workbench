@@ -221,6 +221,9 @@ def _model_handler(task: TaskSpec) -> TaskResult:
     if params.get("regimens"):
         items = regimens_from_params(params["regimens"])
         rows = compare(spec, items)
+        for row, (_, regimen) in zip(rows, items):
+            curve = simulate(spec, regimen)
+            row["curve"] = {"times": curve.times, "central": curve.central}
         simulation = params.get("simulation")
         if simulation:
             target = target_from_params(dict(simulation.get("target") or {}))
