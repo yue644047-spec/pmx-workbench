@@ -33,6 +33,7 @@ export default function ReportView({ projectId }) {
   const [templateMeta, setTemplateMeta] = useState({});
   const [reviewer, setReviewer] = useState("u-qa");
   const [approver, setApprover] = useState("u-head");
+  const [reauthCode, setReauthCode] = useState("");
   const [tplCode, setTplCode] = useState("PMX-REPORT");
   const [tplName, setTplName] = useState("临床药理报告模板");
   const [tplSections, setTplSections] = useState("摘要\n方法\n结果\n结论");
@@ -428,9 +429,12 @@ export default function ReportView({ projectId }) {
                        onChange={(e) => setReviewer(e.target.value)} />
             <TextInput id="rep-approver" size="sm" labelText="批准人账号" value={approver}
                        onChange={(e) => setApprover(e.target.value)} />
+            <TextInput id="rep-reauth" size="sm" labelText="动态码（启用二次认证后必填）"
+                       value={reauthCode} onChange={(e) => setReauthCode(e.target.value)} />
             <Button size="sm" kind="secondary" /* 按状态禁用：状态不对的按钮不该看起来可点 */
             disabled={busy || reviewer === approver || report.state !== "待复核"}
-                    onClick={() => act("approve", { reviewer, approver, signer_name: "批准人" })}>
+                    onClick={() => act("approve", { reviewer, approver, signer_name: "批准人",
+                                                   reauth_code: reauthCode.trim() })}>
               批准
             </Button>
             <Button size="sm" disabled={busy || report.state !== "已批准"}

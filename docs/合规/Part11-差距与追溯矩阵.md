@@ -22,11 +22,11 @@
 
 **最影响「能否用于受监管场景」的三件事**（按风险排序）：
 
-1. **签名时没有重新认证，也没有两个不同组件**：登录已有口令校验，但批准动作不再要求证明「你是你」；
-   账号 + 口令都属于「知道的东西」，不构成 11.200 要求的两个不同组件（11.200）。
+1. **签名人身份仍由请求字段声明**：锁库与报告批准已要求操作者输入 TOTP 动态码，
+   但「复核人 / 批准人」仍是请求里的账号字段，不是每个签名人各自认证（11.200）。
 2. **留存、法律保留、备份恢复未实现**：审计与记录能查、能导出，但没有留存期限策略、
    不可删除期、备份与恢复演练（11.10(c)）。
-3. **本地口令不是机构身份源**：没有接 SSO/IDP、没有第二因素、没有口令更换周期；
+3. **本地口令/TOTP 不是机构身份源**：没有接 SSO/IDP、TOTP 密钥以明文存库、无恢复码；
    令牌仍是内存态，重启即失效（11.300）。
 
 ---
@@ -40,7 +40,7 @@
 | 11.10(a) | 验证系统能稳定产生准确、可靠结果 | 全量自动化测试、迁移一致性检查、引擎恢复性研究（FO/NCA 等）、持续集成本地脚本 | `tests/`、`docs/STATS.md`、`docs/开发说明.md`、`infra/ci/` | 无正式验证方案（VP）、IQ/OQ/PQ 报告与签批；无真实 CI 运行记录 | 部分具备 |
 | 11.10(b) | 能生成准确、完整的电子记录副本，供检查 | 审计 CSV 导出；数据集 XPT/CSV 导出并带哈希；报告归档包含取值、章节、溯源与签名摘要 | `src/pmx/api/app.py`（`/gov/audit/export`、`/dat/exports/.../download`）、`src/pmx/rep/service.py`、`src/pmx/reg/package.py` | 审计记录无人类可读 PDF/打印版；导出的完整性依赖调用方保存哈希 | 部分具备 |
 | 11.10(c) | 记录保护、可检索，保存期内可读 | 审计事件禁止 ORM 修改/删除；哈希链 + 例行校验；对象存储按哈希寻址；审计可按对象/人/动作/时间检索 | `src/pmx/audit.py`、`src/pmx/gov/audit_check.py`、`src/pmx/storage.py`、`tests/test_audit_check.py`、`tests/test_audit_query.py` | **无留存期限与法律保留**；无备份/恢复；数据库管理员可重算整条链；无归档介质迁移策略 | 部分具备 |
-| 11.10(d) | 限制系统访问，仅授权人员可访问 | 能力矩阵（起草→复核→生效）、项目范围角色、角色互斥、账号停用、令牌过期；**已口令校验 + 失败锁定 + 首登强制改密** | `src/pmx/gov/service.py`、`src/pmx/gov/passwords.py`、`src/pmx/bootstrap.py`、`tests/test_navigation.py`、`tests/test_auth.py` | 无 SSO/MFA；DEV 头身份仅在 DEV/TEST 可用；令牌为内存表，重启失效；无并发会话与锁定策略 | 部分具备 |
+| 11.10(d) | 限制系统访问，仅授权人员可访问 | 能力矩阵（起草→复核→生效）、项目范围角色、角色互斥、账号停用、令牌过期；**口令校验 + 失败锁定 + 首登强制改密 + TOTP 二次认证** | `src/pmx/gov/service.py`、`src/pmx/gov/passwords.py`、`src/pmx/gov/second_factor.py`、`tests/test_navigation.py`、`tests/test_auth.py`、`tests/test_totp.py` | 无 SSO/MFA 统一管理；DEV 头身份仅在 DEV/TEST 可用；令牌为内存表；无并发会话与锁定策略 | 部分具备 |
 | 11.10(e) | 安全、可追溯的审计追踪 | 追加式审计：操作人、动作、对象、前后值、原因、时间、trace_id；哈希链；断链可定位并留检查记录 | `src/pmx/audit.py`、`src/pmx/gov/audit_check.py`、`docs/工作台完善点清单.md` §32–§33 | 无留存期；无外部 WORM；审计复核是人工动作，没有周期性签核流程 | 已具备（技术控制）/ 部分（制度） |
 | 11.10(f) | 操作检查：顺序、有效性 | 审计序号唯一、链哈希逐条复算、导出前重算内容哈希、数据集版本与引擎版本准入 | `src/pmx/audit.py`、`src/pmx/api/app.py`、`tests/test_audit_check.py`、`tests/test_export.py` | 无系统级「操作检查规范」文档；部分检查散落在服务层 | 部分具备 |
 | 11.10(g) | 权限检查：确保只有授权者可执行 | 接口层统一 `gov.check`；四眼（编制/复核/批准互斥）；项目成员校验；导航按能力位过滤 | `src/pmx/api/app.py`、`src/pmx/gov/service.py`、`tests/test_gov.py`、`tests/test_review_report.py` | 依赖身份可信；无集中式策略引擎与定期权限复核报告 | 已具备（技术控制） |
@@ -61,8 +61,8 @@
 | 条款 | 要求（摘要） | 现状 | 证据 | 差距 | 符合度 |
 | --- | --- | --- | --- | --- | --- |
 | 11.100 | 签名唯一、身份可验证、不得重用 | `user_id` 主键唯一；账号停用；签名记录签署人；登录提供口令校验 | `src/pmx/gov/models.py`、`src/pmx/gov/quality.py`、`src/pmx/gov/passwords.py`、`tests/test_auth.py` | **无独立身份核验流程**（账号由管理员创建）；无「ID 不复用」约束校验；无签名人授权清单 | 部分具备 |
-| 11.200 | 签名由两个不同组件构成；非连续访问须重新认证 | 登录有口令；签名包含「签署人 + 含义 + 时间」 | `src/pmx/gov/quality.py`、`src/pmx/gov/passwords.py`、`src/pmx/api/app.py` | **批准不要求再次认证**；账号 + 口令同为「知道的东西」，**不构成两个不同组件**；无签名失败计数与锁定 | 部分具备（缺关键控制） |
-| 11.300 | 身份码/口令的发放、周期更换、保密与丢失处置 | PBKDF2-HMAC-SHA256 + 随机盐；≥12 位且至少两类字符；连续失败 5 次锁定 15 分钟；管理员重置后强制首登改密；审计不含口令 | `src/pmx/gov/auth.py`、`src/pmx/gov/passwords.py`、`tests/test_auth.py` | 无口令更换周期、无自助找回；令牌在内存；无并发会话上限；策略与迭代次数不可配置；无第二因素 | 部分具备 |
+| 11.200 | 签名由两个不同组件构成；非连续访问须重新认证 | 口令（知道）+ TOTP 动态码（持有设备）；锁库与报告批准要求操作者当场输入动态码；动态码防重放 | `src/pmx/gov/second_factor.py`、`src/pmx/gov/totp.py`、`src/pmx/api/app.py`、`tests/test_totp.py` | **签名人仍由请求字段（reviewer/approver）声明**，不是每个签名人各自认证；未启用时 DEV 可跳过；TOTP 失败无锁定与恢复码 | 部分具备（缺签名人级认证） |
+| 11.300 | 身份码/口令的发放、周期更换、保密与丢失处置 | PBKDF2-HMAC-SHA256 + 随机盐；≥12 位且至少两类字符；连续失败 5 次锁定 15 分钟；管理员重置后强制首登改密；审计不含口令；TOTP 密钥与动态码防重放 | `src/pmx/gov/auth.py`、`src/pmx/gov/passwords.py`、`src/pmx/gov/second_factor.py`、`tests/test_auth.py`、`tests/test_totp.py` | 无口令更换周期、无自助找回；令牌在内存；无并发会话上限；TOTP 失败未纳入锁定、无恢复码；TOTP 密钥明文存库 | 部分具备 |
 
 ### 2.4 11.30 开放系统
 
@@ -76,9 +76,9 @@
 
 | 优先级 | 差距 | 影响 | 建议 |
 | --- | --- | --- | --- |
-| P0 | 电子签名缺第二组件与签署时重新认证 | 11.200 不满足；共享终端下可代签 | 签名动作要求独立组件（硬件令牌/OTP/证书）+ 重新认证，并记录认证事件与失败锁定 |
+| P0 | 签名人身份仍由请求字段声明 | 操作者做了 TOTP，但 reviewer/approver 可由他人代填；11.200 的签名人级认证未闭环 | 改成「每个签名人各自认证」：复核、批准分两步，各自登录 + 动态码，禁止代填账号 |
 | P0 | 留存期限、法律保留、备份恢复未实现 | 11.10(c) 不满足；记录可能丢失或提前删除 | 定义留存矩阵（对象/年限/介质）；实现软删除禁止与保留期锁定；建立备份与恢复演练 |
-| P1 | 本地口令未接机构身份源 | 账号生命周期、离职回收、身份核验仍靠人工 | 接 SSO/OIDC 或 LDAP；增加第二因素；建立账号核验与定期复核流程 |
+| P1 | 本地口令/TOTP 未接机构身份源 | 账号生命周期、离职回收、身份核验仍靠人工；TOTP 密钥明文存库 | 接 SSO/OIDC 或 LDAP；TOTP 密钥加密存储；增加恢复码与失败锁定 |
 | P1 | 令牌为内存态、无并发会话上限 | 重启即全员掉线；无法限制共享账号 | 换签名令牌 + 持久化会话；增加并发会话与设备管理 |
 | P1 | 无正式验证方案与 IQ/OQ/PQ | 11.10(a) 只能算「自动化测试」，不能算「系统验证」 | 编写 VP、需求追溯矩阵、IQ/OQ/PQ 脚本与报告模板，纳入签批 |
 | P1 | 审计链可被数据库管理员重算 | 防篡改强度有限 | 导出到 WORM/只写对象存储或远程日志；定期对账 |
@@ -94,6 +94,7 @@
 | --- | --- | --- | --- |
 | 身份与令牌 | `src/pmx/gov/auth.py`、`src/pmx/api/app.py` | 登录返回令牌、`/auth/me`、登出 | `tests/test_auth.py` |
 | 口令与锁定 | `src/pmx/gov/passwords.py`、`src/pmx/gov/auth.py` | 登录失败/锁定/登录成功审计；锁定期返回 429 | `tests/test_auth.py` |
+| 二次认证 | `src/pmx/gov/totp.py`、`src/pmx/gov/second_factor.py` | 激活/重置/签署前认证审计；动态码重放被拒 | `tests/test_totp.py` |
 | 能力授权 | `src/pmx/gov/service.py`、`src/pmx/bootstrap.py` | 审计中的 `authorize` 事件 | `tests/test_gov.py`、`tests/test_navigation.py` |
 | 角色互斥 / 四眼 | `src/pmx/gov/service.py`、`src/pmx/rep/service.py` | 拒绝审计事件与冲突原因 | `tests/test_review_report.py`、`tests/test_project_admin.py` |
 | 电子签名 | `src/pmx/gov/quality.py` | 签名表、签名哈希、撤销记录 | `tests/test_signature_validity.py` |

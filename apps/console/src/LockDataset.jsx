@@ -9,6 +9,7 @@ import { authHeaders } from "./api.js";
 export default function LockDataset({ datasetRef, onLocked }) {
   const [reviewer, setReviewer] = useState("u-dm");
   const [approver, setApprover] = useState("u-owner");
+  const [reauthCode, setReauthCode] = useState("");
   const [message, setMessage] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -32,6 +33,7 @@ export default function LockDataset({ datasetRef, onLocked }) {
           body: JSON.stringify({
             version: Number(version || 1),
             signatures: { 数据管理员: reviewer.trim(), 项目负责人: approver.trim() },
+            reauth_code: reauthCode.trim(),
           }),
         });
       const body = await res.json();
@@ -56,6 +58,8 @@ export default function LockDataset({ datasetRef, onLocked }) {
                    value={reviewer} onChange={(e) => setReviewer(e.target.value)} />
         <TextInput id="lock-approver" size="sm" labelText="批准人（项目负责人账号）"
                    value={approver} onChange={(e) => setApprover(e.target.value)} />
+        <TextInput id="lock-reauth" size="sm" labelText="动态码（启用二次认证后必填）"
+                   value={reauthCode} onChange={(e) => setReauthCode(e.target.value)} />
         <Button size="sm" disabled={busy || samePerson || !reviewer || !approver} onClick={submit}>
           {busy ? "提交中…" : "锁库并双签"}
         </Button>

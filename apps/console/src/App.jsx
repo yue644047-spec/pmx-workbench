@@ -36,6 +36,7 @@ import ParamsView from "./ParamsView.jsx";
 import ProjectView from "./ProjectView.jsx";
 import NotificationView from "./NotificationView.jsx";
 import ModelCompareView from "./ModelCompareView.jsx";
+import TotpPanel from "./TotpPanel.jsx";
 import LoginView from "./LoginView.jsx";
 import TeamStrip from "./TeamStrip.jsx";
 import { clearSession, getToken, getUserId } from "./auth.js";
@@ -85,6 +86,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(getUserId());
   const [loggedIn, setLoggedIn] = useState(Boolean(getToken()));
   const [allowedModules, setAllowedModules] = useState(null);
+  const [securityOpen, setSecurityOpen] = useState(false);
   const [nextSteps, setNextSteps] = useState([]);
   const [dbInfo, setDbInfo] = useState(null);
   const [inbox, setInbox] = useState([]);
@@ -234,10 +236,12 @@ export default function App() {
       inbox={inbox}
       onCreateProject={createProject}
       user={currentUser || "未登录"}
+      onOpenSecurity={() => setSecurityOpen(true)}
       onLogout={async () => { const { logout } = await import("./auth.js");
                               await logout(); clearSession();
                               setLoggedIn(false); }}
     >
+      {securityOpen && <TotpPanel onClose={() => setSecurityOpen(false)} />}
       <header className="pmx-topbar">
         <span className="pmx-topbar__title">
           {GLOBAL_TABS.has(tab)

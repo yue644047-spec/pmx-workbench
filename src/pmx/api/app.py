@@ -234,6 +234,17 @@ def create_app() -> FastAPI:
             must_change=True, trace_id=p.trace_id)
         return {"data": {"user_id": user_id, "must_change_password": True}}
 
+    @app.post(f"/api/{API_VERSION}/gov/users/{{user_id}}/totp/reset")
+    def reset_totp(user_id: str, session=Depends(session_dep),
+                   p: Principal = Depends(principal)):
+        '''管理员重置二次认证：清除密钥，用户需重新绑定。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability="gov.user.create", trace_id=p.trace_id)
+        from ..gov.second_factor import SecondFactorService
+        SecondFactorService(session).reset(user_id=user_id, actor=p.user_id,
+                                           trace_id=p.trace_id)
+        return {"data": {"user_id": user_id, "totp_enabled": False}}
+
     @app.post(f"/api/{API_VERSION}/gov/users/{{user_id}}/roles", status_code=201)
     def grant_role(user_id: str, body: dict[str, Any], session=Depends(session_dep),
                    p: Principal = Depends(principal)):
@@ -601,6 +612,10 @@ def create_app() -> FastAPI:
 
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='dat.dataset.lock', trace_id=p.trace_id)
+        from ..gov.second_factor import require_reauthentication
+        require_reauthentication(session, user_id=p.user_id,
+                                 code=str(body.get('reauth_code') or ''),
+                                 trace_id=p.trace_id)
         row = DatasetService(session, default_store()).lock(dataset_code=dataset_code, version=int(body['version']), actor=p.user_id, signatures=body['signatures'], trace_id=p.trace_id)
         return {'data': {'dataset': row.ref, 'locked': row.locked,
                          'locked_at': row.locked_at.isoformat() if row.locked_at else ''}}
@@ -742,6 +757,10 @@ def create_app() -> FastAPI:
     def approve_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='rep.report.approve', trace_id=p.trace_id)
+        from ..gov.second_factor import require_reauthentication
+        require_reauthentication(session, user_id=p.user_id,
+                                 code=str(body.get('reauth_code') or ''),
+                                 trace_id=p.trace_id)
         report = ReportService(session, default_store()).approve(report_id=report_id, reviewer=body['reviewer'], approver=body['approver'], signer_name=body.get('signer_name', ''), trace_id=p.trace_id)
         return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state}}
 
@@ -2303,10 +2322,30 @@ def create_app() -> FastAPI:
         return {'data': {'token': token.value, 'expires_at': token.expires_at,
                          'user_id': p.user_id, 'must_change_password': False}}
 
+    @app.post(f'/api/{API_VERSION}/auth/totp/enroll')
+    def totp_enroll(session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生成 TOTP 密钥（尚未启用）；需先设置登录口令。返回密钥与 otpauth URI。'''
+        from ..gov.second_factor import SecondFactorService
+        secret, uri = SecondFactorService(session).enroll(user_id=p.user_id,
+                                                          trace_id=p.trace_id)
+        return {'data': {'secret': secret, 'otpauth_uri': uri,
+                         'note': '输入一次正确动态码后才会启用；密钥请自行保管'}}
+
+    @app.post(f'/api/{API_VERSION}/auth/totp/activate')
+    def totp_activate(body: dict, session=Depends(session_dep),
+                      p: Principal=Depends(principal)):
+        '''用当前动态码激活二次认证。'''
+        from ..gov.second_factor import SecondFactorService
+        SecondFactorService(session).activate(user_id=p.user_id,
+                                              code=str(body.get('code') or ''),
+                                              trace_id=p.trace_id)
+        return {'data': {'user_id': p.user_id, 'totp_enabled': True}}
+
     @app.get(f'/api/{API_VERSION}/auth/me')
     def auth_me(request: Request, session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)
-        return {'data': {'user_id': p.user_id, 'auth_source': getattr(request.state, 'auth_source', ''), 'roles': gov.effective_roles(p.user_id, '')}}
+        user = session.get(User, p.user_id)
+        return {'data': {'user_id': p.user_id, 'auth_source': getattr(request.state, 'auth_source', ''), 'roles': gov.effective_roles(p.user_id, ''), 'totp_enabled': bool(user and user.totp_enabled)}}
 
     @app.post(f'/api/{API_VERSION}/auth/logout')
     def auth_logout(authorization: str | None=Header(default=None)):

@@ -63,7 +63,7 @@ function interpret(text) {
 
 export default function Workspace({
   projects, currentProject, onChangeProject, active, onNavigate,
-  inbox, user, onLogout, allowed, onCreateProject, children,
+  inbox, user, onLogout, allowed, onCreateProject, children, onOpenSecurity,
 }) {
   const [message, setMessage] = useState("");
   const [reply, setReply] = useState(null);
@@ -146,6 +146,9 @@ export default function Workspace({
 
         <div className="pmx-ws__foot">
           <Tag type="gray" size="sm">{user || "未登录"}</Tag>
+          <button type="button" className="pmx-ws__logout" onClick={onOpenSecurity}>
+            二次认证
+          </button>
           <button type="button" className="pmx-ws__logout" onClick={onLogout}>登出</button>
         </div>
       </aside>

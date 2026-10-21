@@ -61,6 +61,10 @@ class User(Base):
     failed_attempts: Mapped[int] = mapped_column(default=0)
     locked_until: Mapped[datetime | None] = mapped_column(default=None)
     must_change_password: Mapped[bool] = mapped_column(default=False)
+    # 二次认证（TOTP）：密钥不写审计；启用后签署动作须当场校验动态码
+    totp_secret: Mapped[str] = mapped_column(default="")
+    totp_enabled: Mapped[bool] = mapped_column(default=False)
+    totp_last_step: Mapped[int] = mapped_column(default=0)      # 防重放
 
     roles: Mapped[list["UserRole"]] = relationship(back_populates="user",
                                                    cascade="all, delete-orphan")
