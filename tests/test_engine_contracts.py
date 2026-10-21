@@ -123,7 +123,7 @@ def test_任务模型必填项与引擎引用格式():
 
 
 def test_任务类型与运行域口径一致():
-    assert TASK_TYPES == ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化")
+    assert TASK_TYPES == ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化", "模型模拟")
 
 
 # ---------------- 参考求解器 ----------------

@@ -29,11 +29,11 @@ def nlme_subjects(cl: float = 1.5, v: float = 10.0, dose: float = 100.0):
              "dose": dose}]
 
 
-def test_七个引擎都已注册():
+def test_全部引擎都已注册():
     registry = default_registry()
     refs = sorted(manifest.ref for manifest in registry.list())
-    assert refs == ["bayes@1.0.0", "nca@1.0.0", "nlme@1.0.0", "optimize@1.0.0",
-                    "pbbm@1.0.0", "pbpk@1.0.0", "qsp@1.0.0"]
+    assert refs == ["bayes@1.0.0", "model@1.0.0", "nca@1.0.0", "nlme@1.0.0",
+                    "optimize@1.0.0", "pbbm@1.0.0", "pbpk@1.0.0", "qsp@1.0.0"]
     for manifest in registry.list():
         manifest.validate()
 

@@ -208,8 +208,28 @@ def _optimize_handler(task: TaskSpec) -> TaskResult:
                           "iterations": result.iterations})
 
 
+def _model_handler(task: TaskSpec) -> TaskResult:
+    """房室模型正向模拟：模型 + 给药方案 → 浓度-时间曲线。"""
+    from .model import regimen_from_params, simulate, spec_from_params
+
+    params = dict(task.params)
+    spec = spec_from_params(dict(params.get("model") or {}))
+    regimen = regimen_from_params(dict(params.get("regimen") or {}))
+    result = simulate(spec, regimen)
+    return _result(task, {
+        "cmax": round(result.cmax, 9), "tmax": round(result.tmax, 9),
+        "auc_last": round(result.auc(), 9),
+        "final_central": round(result.central[-1], 9) if result.central else 0.0,
+        "effect_tmax": (round(result.times[result.effect.index(max(result.effect))], 9)
+                        if spec.ke0 > 0 and result.effect else None),
+        "points": len(result.times),
+        "times": result.times, "central": result.central,
+        "effect": result.effect if spec.ke0 > 0 else [],
+    })
+
+
 def default_registry() -> EngineRegistry:
-    """内置引擎注册表：七个数值引擎各一个适配器。"""
+    """内置引擎注册表：七个数值引擎 + 一个房室模型模拟引擎。"""
     registry = EngineRegistry()
     io = {"input": {"params": "object"}, "output": {"parameters": "object"}}
     registry.register(_manifest("nca", ("NCA",), capability={"methods": ["linear", "log"]},
@@ -227,4 +247,10 @@ def default_registry() -> EngineRegistry:
                       _qsp_handler)
     registry.register(_manifest("optimize", ("优化",), capability={"algorithms": ["bfgs", "nelder-mead"]},
                                 io_contract=io), _optimize_handler)
+    registry.register(_manifest(
+        "model", ("模型模拟",),
+        capability={"compartments": [1, 2], "routes": ["iv_bolus", "iv_infusion", "oral"],
+                    "effect_compartment": True},
+        io_contract={"input": {"model": "object", "regimen": "object"},
+                     "output": {"central": "array"}}), _model_handler)
     return registry

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """运行队列执行器：把「运行中」的任务真正交给引擎，跑完把结果落库。
 
 为什么需要这一层：调度器只负责改状态，界面上的「算过的结果」因此一直是空壳。
@@ -29,7 +29,7 @@ from .service import RunService
 
 # 运行域用大写引擎代号，引擎注册表用小写；两边只在执行这里对齐一次
 _REGISTRY_CODE = {"NCA": "nca", "NLME": "nlme", "PBPK": "pbpk", "PBBM": "pbbm",
-                  "BAYES": "bayes", "QSP": "qsp", "OPT": "optimize"}
+                  "BAYES": "bayes", "QSP": "qsp", "OPT": "optimize", "MODEL": "model"}
 
 
 def registry_ref(*, engine_code: str, engine_version: str) -> str:

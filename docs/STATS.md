@@ -1,13 +1,13 @@
 # 仓库现状（生成物，勿手改）
 
-> 截至 2026-10-21。由 `PYTHONPATH=src python scripts/stats.py` 生成；
+> 截至 2026-10-22。由 `PYTHONPATH=src python scripts/stats.py` 生成；
 > 与本文件不一致时以本文件为准，改文档的人只引用、不抄数字（清单 P0-8）。
 
 | 维度 | 数量 | 口径 |
 | --- | --- | --- |
 | 路由 | 142 条 | `create_app()` 实际注册的路由数（含静态与探针） |
-| 测试函数 | 752 个 | `tests/test_*.py` 里 `test_` 开头的函数，AST 统计 |
-| 测试文件 | 93 个 | 同上 |
-| 后端代码 | 16993 行 | `src/pmx/**/*.py` 行数 |
+| 测试函数 | 761 个 | `tests/test_*.py` 里 `test_` 开头的函数，AST 统计 |
+| 测试文件 | 94 个 | 同上 |
+| 后端代码 | 17263 行 | `src/pmx/**/*.py` 行数 |
 | 前端代码 | 7566 行 | `apps/console/src` 下 jsx/js/css 行数 |
 | 数值内核 | 1027 行 | `engines/` 下 C++ 源码行数 |

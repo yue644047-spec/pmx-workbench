@@ -42,7 +42,7 @@ CONFLICT_RULES: dict[str, list[tuple[dict[str, Any], str]]] = {
 }
 
 ENGINE_FOR_TASK = {"NCA": "NCA", "NLME": "NLME", "PBPK": "PBPK", "PBBM": "PBBM",
-                   "贝叶斯": "BAYES", "QSP": "QSP", "优化": "OPT"}
+                   "贝叶斯": "BAYES", "QSP": "QSP", "优化": "OPT", "模型模拟": "MODEL"}
 
 
 def fingerprint_of(*, project_id: str, task_type: str, engine_code: str, engine_version: str,

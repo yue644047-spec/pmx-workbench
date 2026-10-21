@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """运行域模型（RUN-01 任务提交与参数校验；4.1 引擎注册口径）。"""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED = "排队中", "运行中", "�
 # 取消是**终态**：取消后不再推进，只能重跑（重跑会新建一次尝试，原记录保持原样）。
 TASK_CANCELLED = "已取消"
 TASK_TERMINAL = (TASK_DONE, TASK_FAILED, TASK_CANCELLED)
-TASK_TYPES = ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化")
+TASK_TYPES = ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化", "模型模拟")
 PRIORITIES = ("生产", "验证", "探索")
 
 

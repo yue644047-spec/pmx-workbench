@@ -13,14 +13,14 @@ BASE = f"/api/{API_VERSION}"
 TIMES = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
 
 
-def test_引擎目录列出七个引擎(client):
+def test_引擎目录列出全部引擎(client):
     response = client.get(f"{BASE}/engine/catalog", headers={"X-User-Id": "admin"})
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    assert len(data) == 7
+    assert len(data) == 8
     refs = {item["engine"] for item in data}
     assert refs == {"nca@1.0.0", "nlme@1.0.0", "pbpk@1.0.0", "pbbm@1.0.0",
-                    "bayes@1.0.0", "qsp@1.0.0", "optimize@1.0.0"}
+                    "bayes@1.0.0", "qsp@1.0.0", "optimize@1.0.0", "model@1.0.0"}
     for item in data:
         assert item["verified"] is True
         assert item["kernel_build"]

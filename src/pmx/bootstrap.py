@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """初始化基线：把 P1 开工所必需的最小治理数据装进去。
 
 装什么（依据技术方案 5.1/5.2/5.4）：
@@ -215,7 +215,7 @@ def _register_engines(session, created: dict[str, object]) -> None:
     existing = {row.ref for row in session.execute(select(Engine)).scalars()}
     # 引擎注册表用小写代码，运行域的既有约定是大写（NCA/NLME/...）：固定映射一次
     run_engine_code = {"nca": "NCA", "nlme": "NLME", "pbpk": "PBPK", "pbbm": "PBBM",
-                       "bayes": "BAYES", "qsp": "QSP", "optimize": "OPT"}
+                       "bayes": "BAYES", "qsp": "QSP", "optimize": "OPT", "model": "MODEL"}
     run = RunService(session)
     for manifest in default_registry().list():
         code, version = manifest.ref.split("@", 1)

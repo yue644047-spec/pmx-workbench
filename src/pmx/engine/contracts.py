@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """共享内核接口契约（引擎框架 1.5.1 / 内核冻结 2.1.5）。
 
 这一份是**唯一口径**：C++20 内核、Python 封装层、运行服务、各引擎都按它对接。
@@ -24,7 +24,7 @@ KERNEL_BASELINE = "C++20 + ISO 标准库 + BLAS/LAPACK"
 FORBIDDEN_KERNEL_DEPS = ("商业数值库", "闭源求解器")
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
-TASK_TYPES = ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化")
+TASK_TYPES = ("NCA", "NLME", "PBPK", "PBBM", "贝叶斯", "QSP", "优化", "模型模拟")
 
 ChangeLevel = Literal["major", "minor", "patch"]
 
