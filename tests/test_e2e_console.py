@@ -632,3 +632,62 @@ def test_参数库能看验证状态并走完确认流程(served_app, browser):
 
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
+
+def _seed_unlocked_dataset(project_id: str, dataset_code: str = "DS-E2E-LOCK") -> None:
+    """塞一个未锁库的数据集版本，让锁库面板在界面上出现。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from pmx.dat.models import DatasetVersion
+
+    assert E2E_DATABASE is not None, "服务还没起来"
+    engine = create_engine(f"sqlite+pysqlite:///{E2E_DATABASE}", future=True)
+    try:
+        with Session(engine) as session:
+            if session.get(DatasetVersion, 1) is None:
+                session.add(DatasetVersion(id=1, dataset_code=dataset_code, version=1,
+                                           project_id=project_id, layer="L0", domain="RAW",
+                                           source_object_key="obj-e2e",
+                                           source_sha256="sha-e2e",
+                                           mapping_version="map-e2e",
+                                           created_by="admin"))
+            session.commit()
+    finally:
+        engine.dispose()
+
+
+def test_锁库面板只让当前身份签自己的角色(served_app, browser):
+    """P0 回归：界面不能再出现「复核人 / 批准人账号」这种替别人签的输入框。"""
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    selected = page.evaluate(
+        """async () => {
+            const res = await fetch('/api/v1/console/overview');
+            const body = await res.json();
+            return (body.data && body.data.project) || '';
+        }""")
+    if not selected:
+        _create_project(page, "P-E2E-LOCK")
+        selected = page.evaluate(
+            """async () => {
+                const res = await fetch('/api/v1/console/overview');
+                const body = await res.json();
+                return (body.data && body.data.project) || '';
+            }""")
+    assert selected, "没有可用的项目"
+    _seed_unlocked_dataset(selected)
+    page.locator('[data-testid="tree-datasets"]').click()
+    page.wait_for_timeout(2500)
+    page.get_by_role("button").filter(has_text="DS-E2E-LOCK").first.click()
+    page.wait_for_timeout(2000)
+
+    body = page.inner_text("body")
+    assert "锁库双签：DS-E2E-LOCK@1" in body
+    assert "签名人固定为" in body, "没有说明签名人就是当前身份"
+    assert page.locator("#lock-reviewer").count() == 0, "还在让人填别人的账号"
+    assert page.locator("#lock-approver").count() == 0
+    assert page.locator("#lock-role").count() == 1, "缺少角色选择"
+    assert "待签" in body
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "lock-sign.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()

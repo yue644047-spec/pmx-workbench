@@ -66,6 +66,10 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("dat.dataset.read", "建模科学家"),
     ("dat.dataset.lock", "系统管理员"),
     ("dat.dataset.lock", "数据管理员"),
+    # 逐人签署：项目负责人也必须能签自己那一步（11.200 要求每个签名人各自认证）
+    ("dat.dataset.sign", "系统管理员"),
+    ("dat.dataset.sign", "数据管理员"),
+    ("dat.dataset.sign", "项目负责人"),
     ("ext.scan.submit", "系统管理员"),
     ("ext.scan.submit", "数据管理员"),
     ("ext.scan.review", "系统管理员"),

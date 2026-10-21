@@ -99,6 +99,82 @@ class DatasetService:
             select(DatasetVersion).where(DatasetVersion.dataset_code == dataset_code)
             .order_by(DatasetVersion.version)).scalars())
 
+    # ---------------- 逐人签署（11.200：签名人必须各自认证） ----------------
+
+    def sign_lock(self, *, dataset_code: str, version: int, role: str, actor: str,
+                  comment: str = "", reauthenticated: bool = False,
+                  trace_id: str = "") -> dict[str, Any]:
+        """一位签署人签一次。身份只认当前登录的 actor，请求里不能指定别人。
+
+        两名签署人都到位（单人模式下只需数据管理员）时，当场完成锁库。
+        """
+        from .models import LOCK_ROLES, LockSignature
+        from ..gov.solo import solo_mode_enabled
+
+        row = self.get(dataset_code, version)
+        if row.locked:
+            raise BusinessRule(f"数据集已锁库：{row.ref}")
+        if role not in LOCK_ROLES:
+            raise BusinessRule(f"锁库签署角色须为 {list(LOCK_ROLES)}，当前为「{role or '未填'}」")
+        roles = self.gov.effective_roles(actor, row.project_id)
+        if role not in roles:
+            self._deny(actor, "dataset", row.ref, f"{actor} 不具备角色 {role}", trace_id)
+            raise BusinessRule(f"当前账号不具备角色「{role}」，不能以该角色签署")
+
+        existing = list(self.session.execute(
+            select(LockSignature).where(LockSignature.dataset_code == dataset_code,
+                                        LockSignature.version == row.version)
+            .order_by(LockSignature.created_at)).scalars())
+        already = next((item for item in existing if item.role == role), None)
+        if already is not None:
+            if already.signer_id != actor:
+                raise BusinessRule(f"角色「{role}」已由 {already.signer_id} 签署，不能替他人改签")
+            return self.lock_status(dataset_code=dataset_code, version=version)
+        if any(item.signer_id == actor for item in existing):
+            raise BusinessRule("两名签署人须为不同人员（四眼原则）：当前账号已经签过另一个角色")
+
+        signature = LockSignature(dataset_code=dataset_code, version=row.version, role=role,
+                                  signer_id=actor, comment=comment,
+                                  reauthenticated=1 if reauthenticated else 0)
+        self.session.add(signature)
+        self.session.flush()
+        existing.append(signature)
+        self.audit.record(actor_id=actor, action="sign", object_type="dataset_lock_signature",
+                          object_id=f"{row.ref}/{role}", trace_id=trace_id,
+                          reason=comment or "锁库签署",
+                          after={"role": role, "signer": actor,
+                                 "reauthenticated": bool(reauthenticated)})
+        self.session.flush()
+
+        solo = solo_mode_enabled() and len(existing) == 1 and role == "数据管理员"
+        if len(existing) >= 2 or solo:
+            signatures = {item.role: item.signer_id for item in existing}
+            self.lock(dataset_code=dataset_code, version=row.version, actor=actor,
+                      signatures=signatures, trace_id=trace_id)
+            return self.lock_status(dataset_code=dataset_code, version=version)
+        return self.lock_status(dataset_code=dataset_code, version=version)
+
+    def lock_status(self, *, dataset_code: str, version: int) -> dict[str, Any]:
+        """还差谁的签名、已经谁签了——界面照这个显示，不自己猜。"""
+        from .models import LOCK_ROLES, LockSignature
+
+        row = self.get(dataset_code, version)
+        rows = list(self.session.execute(
+            select(LockSignature).where(LockSignature.dataset_code == dataset_code,
+                                        LockSignature.version == row.version)
+            .order_by(LockSignature.created_at)).scalars())
+        signed_roles = {item.role for item in rows}
+        return {"dataset": row.ref, "locked": row.locked,
+                "locked_at": row.locked_at.isoformat() if row.locked_at else "",
+                "signed": [{"role": item.role, "signer": item.signer_id,
+                            "comment": item.comment,
+                            "reauthenticated": bool(item.reauthenticated),
+                            "at": item.created_at.isoformat() if item.created_at else ""}
+                           for item in rows],
+                "missing": [item for item in LOCK_ROLES if item not in signed_roles],
+                "required": list(LOCK_ROLES)}
+
+
     def l0_lock_status(self, dataset_code: str, version: int | None = None) -> dict[str, Any]:
         """L0 对象锁保护状态可查（DAT-01 验收④）。"""
         row = self.get(dataset_code, version)
@@ -178,7 +254,11 @@ class DatasetService:
                 gate="QG2", object_type="dataset", object_id=row.ref,
                 object_version=str(row.version),
                 evidence={"质量校验报告": report.id, "双签记录": signatures},
-                author=actor, signatures=signatures, trace_id=trace_id)
+                # 编制人 = 数据管理员签名人。逐人签署时最后点下去的是项目负责人，
+                # 若仍拿 actor 当编制人，会因为「批准人=编制人」被四眼规则拦下——
+                # 那不是四眼不成立，是这里认错了编制人。
+                author=signatures.get("数据管理员", actor), signatures=signatures,
+                trace_id=trace_id)
 
 
         self.audit.record(actor_id=actor, action="approve", object_type="dataset",

@@ -608,7 +608,12 @@ def create_app() -> FastAPI:
 
     @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/lock')
     def lock_dataset(dataset_code: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
-        '''DAT-03 锁库：双签 + 校验结论齐备才放行，同时登记 QG2 门记录。'''
+        '''DAT-03 锁库（旧的一次性接口）：双签 + 校验结论齐备才放行。
+
+        **本接口不接受代替他人签署**：VAL/PROD 下直接拒绝，必须改用
+        `POST /dat/datasets/{code}/lock/sign` 由每位签署人各自登录后签一次。
+        保留它只为 DEV/TEST 的历史用例与演示；它不再是生产路径。
+        '''
 
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='dat.dataset.lock', trace_id=p.trace_id)
@@ -616,9 +621,50 @@ def create_app() -> FastAPI:
         require_reauthentication(session, user_id=p.user_id,
                                  code=str(body.get('reauth_code') or ''),
                                  trace_id=p.trace_id)
+        from ..config import require_password
+        if require_password():
+            raise Unauthenticated('该环境不允许在请求里代替他人署签名：请每位签署人用自己的账号调用 '
+                                  'POST /dat/datasets/{dataset_code}/lock/sign')
         row = DatasetService(session, default_store()).lock(dataset_code=dataset_code, version=int(body['version']), actor=p.user_id, signatures=body['signatures'], trace_id=p.trace_id)
         return {'data': {'dataset': row.ref, 'locked': row.locked,
                          'locked_at': row.locked_at.isoformat() if row.locked_at else ''}}
+
+    @app.post(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/lock/sign')
+    def sign_lock(dataset_code: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''逐人签署：签名人 = 当前登录身份，请求里不能指定别人。
+
+        两人签完当场锁库；界面上「还差谁」由 `lock/signatures` 给出。
+        '''
+
+        gov = GovernanceService(session)
+        service = DatasetService(session, default_store())
+        version = int(body.get('version', 1))
+        # 能力按**数据集所属项目**判定：签名人通常是项目范围内的角色，不是全局角色
+        row = service.get(dataset_code, version)
+        gov.check(user_id=p.user_id, capability='dat.dataset.sign',
+                  project_id=row.project_id, trace_id=p.trace_id)
+        from ..gov.second_factor import require_reauthentication
+        reauthenticated = require_reauthentication(
+            session, user_id=p.user_id, code=str(body.get('reauth_code') or ''),
+            trace_id=p.trace_id)
+        result = service.sign_lock(
+            dataset_code=dataset_code, version=version,
+            role=str(body.get('role') or ''), actor=p.user_id,
+            comment=str(body.get('comment') or ''), reauthenticated=bool(reauthenticated),
+            trace_id=p.trace_id)
+        return {'data': result, 'meta': {'note': '签名人为当前登录身份；未签的角色仍需各自登录后签署'}}
+
+    @app.get(f'/api/{API_VERSION}/dat/datasets/{{dataset_code}}/lock/signatures')
+    def lock_signatures(dataset_code: str, version: int=Query(default=1),
+                        session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''锁库签署进度：谁签了、还差谁、是否已锁。'''
+
+        gov = GovernanceService(session)
+        service = DatasetService(session, default_store())
+        row = service.get(dataset_code, version)
+        gov.check(user_id=p.user_id, capability='dat.dataset.read',
+                  project_id=row.project_id, trace_id=p.trace_id)
+        return {'data': service.lock_status(dataset_code=dataset_code, version=version)}
 
     @app.post(f'/api/{API_VERSION}/run/engines', status_code=201)
     def register_engine(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):

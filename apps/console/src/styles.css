@@ -425,10 +425,24 @@
 
 .pmx-lock__form {
   display: grid;
-  grid-template-columns: 1fr 1fr auto auto;
+  grid-template-columns: 1fr 1fr auto;
   gap: 0.75rem;
   align-items: end;
   margin: 0.75rem 0;
+}
+
+/* 签署意见独占一行：挤在一列里两行高会顶乱整行基线 */
+.pmx-lock__form > :nth-child(3) {
+  grid-column: 1 / -1;
+}
+
+/* 签署进度：一排标签，签完的变绿，没签的留灰 */
+.pmx-lock__progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 0.5rem 0;
 }
 
 @media (max-width: 1100px) {

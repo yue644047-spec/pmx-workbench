@@ -21,6 +21,8 @@ LAYER_MEANING = {
     "L4": "服务层：对外输出",
 }
 DOMAINS = ("SDTM", "ADaM", "SEND", "ANALYSIS", "RAW")
+# 锁库双签的两个角色（顺序即界面显示顺序）
+LOCK_ROLES = ("数据管理员", "项目负责人")
 
 
 class DatasetVersion(Base):
@@ -51,3 +53,25 @@ class DatasetVersion(Base):
     @property
     def ref(self) -> str:
         return f"{self.dataset_code}@{self.version}"
+
+
+class LockSignature(Base):
+    """逐人签署：锁库的每一位签署人都必须自己登录后签一次（11.200）。
+
+    为什么单独一张表：以前的锁库请求把「复核人/批准人」当参数发上来，
+    服务端照抄成签名——只要换上一个账号名，别人的签名就出现了。
+    现在签名只认**当前登录身份**，这张表就是「谁亲手签了」的唯一来源。
+    """
+
+    __tablename__ = "dat_lock_signature"
+    __table_args__ = (UniqueConstraint("dataset_code", "version", "role",
+                                       name="uq_lock_signature_role"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dataset_code: Mapped[str] = mapped_column(index=True, default="")
+    version: Mapped[int] = mapped_column(default=1)
+    role: Mapped[str] = mapped_column(default="")
+    signer_id: Mapped[str] = mapped_column(index=True, default="")
+    comment: Mapped[str] = mapped_column(default="")
+    reauthenticated: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
