@@ -1,5 +1,5 @@
-﻿import React, { useCallback, useEffect, useState } from "react";
-import { Button, InlineLoading, InlineNotification, Tag, TextArea } from "@carbon/react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Button, InlineLoading, InlineNotification, Tag, TextArea, TextInput } from "@carbon/react";
 import { friendlyDetail } from "./messages.js";
 import { authHeaders } from "./api.js";
 
@@ -372,6 +372,8 @@ export default function RunView({ projectId }) {
         )}
       </section>
 
+      <RunReview projectId={projectId} run={selected} />
+
       <section className="pmx-section" data-testid="run-log">
         <div className="pmx-section__head">
           <h2>运行日志（{current}）</h2>
@@ -408,5 +410,172 @@ export default function RunView({ projectId }) {
         )}
       </section>
     </>
+  );
+}
+
+// QG5 评审操作台：先有分析计划，才有对照物；提交结果后由两个人放行。
+// 这里刻意把每一步分开，不做「一键放行」——四眼不是点一下能代替的。
+function RunReview({ projectId, run }) {
+  const [review, setReview] = useState(null);
+  const [planCount, setPlanCount] = useState("");
+  const [reviewer, setReviewer] = useState("u-dm");
+  const [approver, setApprover] = useState("u-qa");
+  const [report, setReport] = useState("");
+  const [notice, setNotice] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const count = run?.result?.regimens?.length || 0;
+
+  const load = useCallback(() => {
+    if (!run || run.task_type !== "模型模拟") return;
+    fetch(`/api/v1/ana/reviews?run_id=${encodeURIComponent(run.task_id)}`,
+          { headers: authHeaders() })
+      .then(read_json)
+      .then((body) => setReview(body.data || null))
+      .catch((err) => setNotice({ kind: "error", text: err.message }));
+  }, [run]);
+
+  useEffect(() => {
+    setReport("");
+    setNotice(null);
+    setPlanCount(count ? String(count) : "");
+    load();
+  }, [load, count]);
+
+  if (!run || run.task_type !== "模型模拟") return null;
+
+  async function call(path, body) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const parsed = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify(body || {}),
+      }).then(read_json);
+      return parsed.data;
+    } catch (err) {
+      setNotice({ kind: "error", text: err.message });
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openReview() {
+    const plan = await call("/api/v1/ana/plans", {
+      project_id: projectId, items: { 方案数: Number(planCount) },
+    });
+    if (!plan) return;
+    const opened = await call("/api/v1/ana/reviews", {
+      run_id: run.task_id, plan_id: plan.plan_id,
+    });
+    if (opened) {
+      setNotice({ kind: "success", text: `评审已开：${opened.review_id}（${opened.state}）` });
+      load();
+    }
+  }
+
+  async function submitResults() {
+    const done = await call(`/api/v1/ana/reviews/${encodeURIComponent(review.review_id)}/submit`,
+                            { results: { 方案数: count } });
+    if (done) {
+      setNotice({ kind: "success", text: `结果已提交（${done.state}），等待复核与批准` });
+      load();
+    }
+  }
+
+  async function release() {
+    const done = await call(`/api/v1/ana/reviews/${encodeURIComponent(review.review_id)}/release`,
+                            { reviewer, approver });
+    if (done) {
+      setNotice({ kind: "success", text: `已放行（${done.state}），现在可以起草报告` });
+      load();
+    }
+  }
+
+  async function draftReport() {
+    const created = await call("/api/v1/rep/reports/from-run", { run_id: run.task_id });
+    if (created) {
+      setReport(created.report_id);
+      setNotice({ kind: "success", text: `报告草稿已生成：${created.report_id}` });
+    }
+  }
+
+  return (
+    <section className="pmx-section" data-testid="review-panel">
+      <div className="pmx-section__head">
+        <h2>结果评审（QG5）</h2>
+        <span className="pmx-muted">
+          当前计划期望方案数：{planCount || "—"}；本次结果方案数：{count}
+        </span>
+      </div>
+      <p className="pmx-muted">
+        分析结果须先过 QG5 才能写进报告。顺序固定：分析计划 → 开评审 → 提交结果对照
+        → 复核人 + 批准人（两人不能是同一人，也不能是编制人）。
+      </p>
+
+      {notice && (
+        <InlineNotification kind={notice.kind === "error" ? "error" : "success"} lowContrast
+                            title={notice.kind === "error" ? "操作被拒" : "已执行"}
+                            subtitle={notice.text} />
+      )}
+
+      {!review && (
+        <div className="pmx-inline">
+          <TextInput id="review-plan-count" labelText="分析计划期望：方案数"
+                     value={planCount} onChange={(event) => setPlanCount(event.target.value)}
+                     data-testid="review-plan-count" />
+          <Button size="sm" disabled={busy} data-testid="review-plan" onClick={openReview}>
+            创建计划并开评审
+          </Button>
+        </div>
+      )}
+
+      {review && (
+        <>
+          <dl className="pmx-kv">
+            <dt>评审</dt><dd className="pmx-mono">{review.review_id}</dd>
+            <dt>状态</dt>
+            <dd><Tag size="sm" type={review.state === "已放行" ? "green" : "cool-gray"}>
+              {review.state}
+            </Tag></dd>
+            <dt>计划期望</dt>
+            <dd className="pmx-mono">{JSON.stringify(review.plan_items)}</dd>
+          </dl>
+
+          {review.state === "编制中" && (
+            <div className="pmx-actions">
+              <Button size="sm" disabled={busy} data-testid="review-submit"
+                      onClick={submitResults}>
+                提交结果（方案数 {count}）
+              </Button>
+            </div>
+          )}
+
+          {review.state === "待复核" && (
+            <div className="pmx-inline">
+              <TextInput id="review-reviewer" labelText="复核人" value={reviewer}
+                         onChange={(event) => setReviewer(event.target.value)} />
+              <TextInput id="review-approver" labelText="批准人" value={approver}
+                         onChange={(event) => setApprover(event.target.value)} />
+              <Button size="sm" disabled={busy} data-testid="review-release" onClick={release}>
+                四眼签署放行
+              </Button>
+            </div>
+          )}
+
+          {review.state === "已放行" && (
+            <div className="pmx-actions">
+              <Button size="sm" disabled={busy} data-testid="review-report"
+                      onClick={draftReport}>
+                起草报告草稿
+              </Button>
+              {report && <span className="pmx-muted">报告：{report}</span>}
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }

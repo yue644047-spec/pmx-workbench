@@ -747,5 +747,21 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     page.wait_for_timeout(2500)
     assert "QG5" in page.inner_text("body"), "未放行时没有给出 QG5 拦截原因"
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "simulation.png"), full_page=True)
+
+    # 走完整条合规链：分析计划 → 开评审 → 提交结果 → 四眼放行 → 起草报告
+    page.locator('[data-testid="tree-runs"]').click()
+    page.wait_for_timeout(2500)
+    page.wait_for_selector('[data-testid="review-panel"]', timeout=20000)
+    page.locator('[data-testid="review-plan"]').click()
+    page.wait_for_selector('[data-testid="review-submit"]', timeout=20000)
+    page.locator('[data-testid="review-submit"]').click()
+    page.wait_for_selector('[data-testid="review-release"]', timeout=20000)
+    page.locator('[data-testid="review-release"]').click()
+    page.wait_for_timeout(2500)
+    assert "已放行" in page.inner_text('[data-testid="review-panel"]'), "四眼放行没有生效"
+    page.locator('[data-testid="review-report"]').click()
+    page.wait_for_timeout(3000)
+    assert "rpt-" in page.inner_text("body"), "放行后没有生成报告草稿"
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "run-review.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

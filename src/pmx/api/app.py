@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """应用服务层 HTTP 入口（API-01 网关契约 / API-02 接口分组 / API-03 认证授权与限流）。
 
 网关口径（API-01 验收）：统一响应结构、统一错误模型（RFC 9457 `application/problem+json`）、
@@ -782,6 +782,29 @@ def create_app() -> FastAPI:
         return {'data': {'review_id': row.id, 'run_id': row.run_id, 'state': row.state,
                          'mismatches': row.mismatches or [],
                          'reviewer': row.reviewer, 'approver': row.approver}}
+
+    @app.get(f'/api/{API_VERSION}/ana/reviews')
+    def reviews_of_run(run_id: str=Query(...), session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''某次运行的最新 QG5 评审：界面据此展示「已开评审 / 待复核 / 已放行」。'''
+
+        from sqlalchemy import select as sa_select
+
+        from ..ana.review import AnalysisPlan, AnalysisReview
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.read', trace_id=p.trace_id)
+        rows = list(session.execute(
+            sa_select(AnalysisReview).where(AnalysisReview.run_id == run_id)
+            .order_by(AnalysisReview.created_at.desc())).scalars())
+        if not rows:
+            return {'data': None, 'meta': {'run_id': run_id}}
+        row = rows[0]
+        plan = session.get(AnalysisPlan, row.plan_id) if row.plan_id else None
+        return {'data': {'review_id': row.id, 'run_id': row.run_id, 'state': row.state,
+                         'plan_id': row.plan_id,
+                         'plan_items': dict(plan.items) if plan else {},
+                         'mismatches': row.mismatches or [],
+                         'reviewer': row.reviewer, 'approver': row.approver},
+                'meta': {'run_id': run_id, 'count': len(rows)}}
 
     @app.post(f'/api/{API_VERSION}/rep/reports/from-run', status_code=201)
     def report_from_run(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
