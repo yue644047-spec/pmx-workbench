@@ -209,14 +209,33 @@ def _optimize_handler(task: TaskSpec) -> TaskResult:
 
 
 def _model_handler(task: TaskSpec) -> TaskResult:
-    """房室模型正向模拟：模型 + 给药方案 → 浓度-时间曲线。"""
+    """房室模型模拟：单方案曲线、多方案并列、Monte Carlo 达标概率。"""
     from .model import regimen_from_params, simulate, spec_from_params
+    from .simulation import (compare, monte_carlo, regimens_from_params,
+                             target_from_params)
 
     params = dict(task.params)
     spec = spec_from_params(dict(params.get("model") or {}))
+
+    # 多方案：一次给出所有方案的指标，并按 AUC 给出相对最优方案的比例
+    if params.get("regimens"):
+        items = regimens_from_params(params["regimens"])
+        rows = compare(spec, items)
+        simulation = params.get("simulation")
+        if simulation:
+            target = target_from_params(dict(simulation.get("target") or {}))
+            for row, (_, regimen) in zip(rows, items):
+                row["simulation"] = monte_carlo(
+                    spec, regimen, subjects=int(simulation.get("subjects", 200)),
+                    seed=int(simulation.get("seed", 0)),
+                    omega=dict(simulation.get("omega") or {}), target=target)
+        return _result(task, {"regimens": rows,
+                              "model": {"compartments": spec.compartments,
+                                        "route": spec.route}})
+
     regimen = regimen_from_params(dict(params.get("regimen") or {}))
     result = simulate(spec, regimen)
-    return _result(task, {
+    payload: dict[str, Any] = {
         "cmax": round(result.cmax, 9), "tmax": round(result.tmax, 9),
         "auc_last": round(result.auc(), 9),
         "final_central": round(result.central[-1], 9) if result.central else 0.0,
@@ -225,7 +244,18 @@ def _model_handler(task: TaskSpec) -> TaskResult:
         "points": len(result.times),
         "times": result.times, "central": result.central,
         "effect": result.effect if spec.ke0 > 0 else [],
-    })
+    }
+    simulation = params.get("simulation")
+    if simulation:
+        from .simulation import metrics
+
+        payload["metrics"] = metrics(spec, regimen)
+        payload["simulation"] = monte_carlo(
+            spec, regimen, subjects=int(simulation.get("subjects", 200)),
+            seed=int(simulation.get("seed", 0)),
+            omega=dict(simulation.get("omega") or {}),
+            target=target_from_params(dict(simulation.get("target") or {})))
+    return _result(task, payload)
 
 
 def default_registry() -> EngineRegistry:

@@ -130,14 +130,13 @@ def simulate(spec: ModelSpec, regimen: Regimen) -> SimulationResult:
     # 事件点：每次给药开始、每次输注结束、每个输出时刻。全部打断步长。
     stops: set[float] = {0.0}
     for dose in doses:
-        stops.add(round(dose.time, 9))
+        # 口服的滞后时间按每次给药各自计算：药到吸收部位的时刻才是事件点，
+        # 否则第二次给药会因为「绝对时间已过 tlag」而提前开始吸收。
+        arrival = dose.time + (spec.tlag if spec.route == "oral" else 0.0)
+        stops.add(round(arrival, 9))
         if dose.duration > 0:
             stops.add(round(dose.time + dose.duration, 9))
     stops.update(round(t, 9) for t in output_times)
-    # 输注结束时刻：积分到「结束前一瞬」，避免 RK4 的最后一级落在
-    # 速率已关闭的那一侧，造成一次 h/6·rate 的系统偏差
-    infusion_ends = {round(dose.time + dose.duration, 9)
-                     for dose in doses if dose.duration > 0}
     ordered = sorted(stops)
 
     result = SimulationResult(times=[], central=[], peripheral=[], effect=[], doses=doses)
@@ -150,10 +149,9 @@ def simulate(spec: ModelSpec, regimen: Regimen) -> SimulationResult:
     for stop in ordered:
         if stop <= 0:
             continue
-        target = stop - 1e-9 if round(stop, 9) in infusion_ends else stop
-        while t < target - 1e-12:
-            step = min(_H_MAX, target - t)
-            y = _rk4(spec, doses, t, y, step)
+        while t < stop - 1e-12:
+            step = min(_H_MAX, stop - t)
+            y = _rk4(spec, doses, t, y, step, limit=stop)
             t += step
         t = stop
         # 采样口径：先落实恰在此时刻的给药，再取值（即「给药后」浓度）。
@@ -174,8 +172,11 @@ def _apply_doses_at(spec: ModelSpec, doses: Sequence[Dose], t: float,
                     y: list[float]) -> list[float]:
     state = list(y)
     for dose in doses:
-        if abs(dose.time - t) > 1e-9 or dose.duration > 0:
+        if dose.duration > 0:
             continue                      # 输注按速率给药，不在这里加药量
+        arrival = dose.time + (spec.tlag if spec.route == "oral" else 0.0)
+        if abs(arrival - t) > 1e-9:
+            continue
         if spec.route == "oral":
             state[0] += dose.amount * spec.f
         else:
@@ -187,13 +188,12 @@ def _rhs(spec: ModelSpec, doses: Sequence[Dose], t: float, y: list[float]) -> li
     depot, central, peripheral, effect = y
     k10 = spec.cl / spec.v1
     oral = spec.route == "oral"
-    absorbing = oral and t >= spec.tlag - 1e-12
 
-    d_depot = -spec.ka * depot if absorbing else 0.0
-    inflow = spec.ka * depot if absorbing else 0.0
+    d_depot = -spec.ka * depot if oral else 0.0
+    inflow = spec.ka * depot if oral else 0.0
     infusion = 0.0
     for dose in doses:
-        if dose.duration > 0 and dose.time - 1e-12 <= t < dose.time + dose.duration - 1e-12:
+        if dose.duration > 0 and dose.time <= t < dose.time + dose.duration:
             infusion += dose.amount / dose.duration
 
     if spec.compartments == 2:
@@ -208,11 +208,16 @@ def _rhs(spec: ModelSpec, doses: Sequence[Dose], t: float, y: list[float]) -> li
 
 
 def _rk4(spec: ModelSpec, doses: Sequence[Dose], t: float, y: list[float],
-         h: float) -> list[float]:
-    k1 = _rhs(spec, doses, t, y)
-    k2 = _rhs(spec, doses, t + h / 2, _add(y, k1, h / 2))
-    k3 = _rhs(spec, doses, t + h / 2, _add(y, k2, h / 2))
-    k4 = _rhs(spec, doses, t + h, _add(y, k3, h))
+         h: float, *, limit: float) -> list[float]:
+    # 在事件边界上取左极限：RK4 的最后一级正好落在「输注刚开始/刚结束」的时刻，
+    # 若直接用该时刻的速率，会引入一次 h/6·rate 的系统偏差（实测 0.4%）。
+    def rhs(local_t: float, state: list[float]) -> list[float]:
+        return _rhs(spec, doses, min(local_t, limit - 1e-12), state)
+
+    k1 = rhs(t, y)
+    k2 = rhs(t + h / 2, _add(y, k1, h / 2))
+    k3 = rhs(t + h / 2, _add(y, k2, h / 2))
+    k4 = rhs(t + h, _add(y, k3, h))
     return [value + h / 6 * (a + 2 * b + 2 * c + d)
             for value, a, b, c, d in zip(y, k1, k2, k3, k4)]
 
