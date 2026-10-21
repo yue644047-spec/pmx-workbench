@@ -1251,3 +1251,8 @@
   max-width: 720px;
   margin-top: 16px;
 }
+
+.pmx-sim__task {
+  margin: 8px 0 4px;
+  overflow-wrap: anywhere;
+}

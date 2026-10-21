@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """运行域服务：RUN-01 任务提交与参数校验（含 4.1 引擎注册与验证口径）。
 
 对齐 V2.1 验收标准：
@@ -43,6 +43,9 @@ CONFLICT_RULES: dict[str, list[tuple[dict[str, Any], str]]] = {
 
 ENGINE_FOR_TASK = {"NCA": "NCA", "NLME": "NLME", "PBPK": "PBPK", "PBBM": "PBBM",
                    "贝叶斯": "BAYES", "QSP": "QSP", "优化": "OPT", "模型模拟": "MODEL"}
+
+# 不吃数据的任务：模拟用的是给定模型与给药方案，不该被「必须先锁库」挡住
+DATA_FREE_TASK_TYPES = ("模型模拟",)
 
 
 def fingerprint_of(*, project_id: str, task_type: str, engine_code: str, engine_version: str,
@@ -140,14 +143,24 @@ class RunService:
             if len(versions) == 1:
                 engine_version = versions[0]
 
-        # ① 数据集物理拦截：未过 QG2 一律拒绝，并在审计里留下拒绝事件
-        try:
-            dataset = self.datasets.assert_usable_for_run(dataset_code=dataset_code,
-                                                          version=dataset_version)
-        except Exception as exc:
-            self._deny(actor, "run_task", f"{task_type}/{dataset_code}@{dataset_version}",
-                       f"数据集未过 QG2，任务提交被拦截：{exc}", trace_id)
-            raise
+        # ① 数据集物理拦截：未过 QG2 一律拒绝，并在审计里留下拒绝事件。
+        # 模拟类任务不绑定数据；其余任务没有数据集就当缺项拒绝。
+        if dataset_code:
+            try:
+                dataset = self.datasets.assert_usable_for_run(dataset_code=dataset_code,
+                                                              version=dataset_version)
+            except Exception as exc:
+                self._deny(actor, "run_task", f"{task_type}/{dataset_code}@{dataset_version}",
+                           f"数据集未过 QG2，任务提交被拦截：{exc}", trace_id)
+                raise
+            dataset_version_value = dataset.version
+        else:
+            if task_type not in DATA_FREE_TASK_TYPES:
+                self._deny(actor, "run_task", task_type,
+                           f"任务类型 {task_type} 需要锁库数据集", trace_id)
+                raise BusinessRule(f"任务类型 {task_type} 需要锁库数据集；模拟类任务可不填")
+            dataset = None
+            dataset_version_value = 0
 
         # ② 引擎版本：不存在 / 已停用 / 未验证都显式报错并给出验证状态
         engine = self.get_engine(engine_code, engine_version)
@@ -175,7 +188,7 @@ class RunService:
         # ④ 指纹去重
         fp = fingerprint_of(project_id=project_id, task_type=task_type, engine_code=engine_code,
                             engine_version=engine_version, dataset_code=dataset_code,
-                            dataset_version=dataset.version, model_ref=model_ref, params=params)
+                            dataset_version=dataset_version_value, model_ref=model_ref, params=params)
         if retry_of:
             # 重跑不复制原任务的指纹：同一份输入跑第二次本来就该产生第二条记录。
             fp = hashlib.sha256(f"{fp}|retry-of:{retry_of}|attempt:{attempt}"
@@ -187,16 +200,16 @@ class RunService:
 
         task = RunTask(project_id=project_id, task_type=task_type, engine_code=engine_code,
                        engine_version=engine_version, dataset_code=dataset_code,
-                       dataset_version=dataset.version, model_ref=model_ref, params=params,
+                       dataset_version=dataset_version_value, model_ref=model_ref, params=params,
                        priority=priority, fingerprint=fp, submitted_by=actor,
-                       engine_ref=engine.ref, data_hash=dataset.source_sha256 or "",
+                       engine_ref=engine.ref, data_hash=(dataset.source_sha256 or "") if dataset else "",
                        retry_of=retry_of, attempt=attempt)
         self.session.add(task)
         self.session.flush()
         self.audit.record(actor_id=actor, action="create", object_type="run_task",
                           object_id=task.id, trace_id=trace_id,
                           after={"type": task_type, "engine": engine.ref,
-                                 "dataset": dataset.ref, "priority": priority,
+                                 "dataset": dataset.ref if dataset else "", "priority": priority,
                                  "fingerprint": fp, "status": TASK_QUEUED,
                                  "retry_of": retry_of, "attempt": attempt})
         self.session.flush()

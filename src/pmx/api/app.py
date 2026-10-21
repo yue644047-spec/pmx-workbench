@@ -684,7 +684,7 @@ def create_app() -> FastAPI:
     def submit_task(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='run.task.submit', trace_id=p.trace_id)
-        task, deduplicated = RunService(session, default_store()).submit_task(project_id=body['project_id'], task_type=body['task_type'], dataset_code=body['dataset_code'], dataset_version=int(body.get('dataset_version', 1)), params=body.get('params', {}), actor=p.user_id, engine_code=body.get('engine_code', ''), engine_version=body.get('engine_version', ''), model_ref=body.get('model_ref', ''), priority=body.get('priority', '生产'), trace_id=p.trace_id)
+        task, deduplicated = RunService(session, default_store()).submit_task(project_id=body['project_id'], task_type=body['task_type'], dataset_code=body.get('dataset_code', ''), dataset_version=int(body.get('dataset_version', 1)), params=body.get('params', {}), actor=p.user_id, engine_code=body.get('engine_code', ''), engine_version=body.get('engine_version', ''), model_ref=body.get('model_ref', ''), priority=body.get('priority', '生产'), trace_id=p.trace_id)
         return {'data': {'task_id': task.id, 'status': task.status, 'engine': task.engine_ref, 'deduplicated': deduplicated}}
 
     @app.get(f'/api/{API_VERSION}/run/tasks/{{task_id}}')
@@ -695,7 +695,22 @@ def create_app() -> FastAPI:
         task = session.get(RunTask, task_id)
         if task is None:
             raise PlatformError(f'任务不存在：{task_id}')
-        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type, 'engine': task.engine_ref, 'dataset': f'{task.dataset_code}@{task.dataset_version}', 'fingerprint': task.fingerprint, 'failure': task.failure_detail or '', 'result': (task.result_json or {}).get('parameters', {}), 'diagnostics': (task.result_json or {}).get('diagnostics', {})}}
+        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type, 'engine': task.engine_ref, 'dataset': (f'{task.dataset_code}@{task.dataset_version}' if task.dataset_code else ''), 'fingerprint': task.fingerprint, 'failure': task.failure_detail or '', 'result': (task.result_json or {}).get('parameters', {}), 'diagnostics': (task.result_json or {}).get('diagnostics', {})}}
+
+    @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/execute')
+    def execute_task(task_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''立即执行一条指定任务：界面「比较并模拟」用它把结果落库并可追溯。
+
+        与批量 dispatch 的区别：这里明确指定任务，不会顺手把队列里别的任务跑掉。
+        '''
+
+        from ..run.executor import TaskExecutor
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.execute', trace_id=p.trace_id)
+        task = TaskExecutor(session, default_store()).execute(task_id, actor=p.user_id)
+        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type,
+                         'engine': task.engine_ref, 'failure': task.failure_detail or '',
+                         'result': (task.result_json or {}).get('parameters', {})}}
 
     @app.post(f'/api/{API_VERSION}/ana/explore', status_code=201)
     def explore(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -2502,7 +2517,7 @@ def create_app() -> FastAPI:
             if row.status == '排队中':
                 queue_rank += 1
                 position = queue_rank
-            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or '', 'attempt': row.attempt or 1, 'retry_of': row.retry_of or '', 'cancel_reason': row.cancel_reason or '', 'started_at': row.started_at.isoformat() if row.started_at else '', 'finished_at': row.finished_at.isoformat() if row.finished_at else '', 'elapsed_seconds': elapsed, 'queue_position': position, 'failure': row.failure_detail or '', 'result': (row.result_json or {}).get('parameters', {})})
+            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': (f'{row.dataset_code}@{row.dataset_version}' if row.dataset_code else ''), 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or '', 'attempt': row.attempt or 1, 'retry_of': row.retry_of or '', 'cancel_reason': row.cancel_reason or '', 'started_at': row.started_at.isoformat() if row.started_at else '', 'finished_at': row.finished_at.isoformat() if row.finished_at else '', 'elapsed_seconds': elapsed, 'queue_position': position, 'failure': row.failure_detail or '', 'result': (row.result_json or {}).get('parameters', {})})
         return {'data': data, 'meta': {'count': len(data), 'queued': sum(1 for item in data if item['status'] == '排队中'), 'running': sum(1 for item in data if item['status'] == '运行中')}}
 
     @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/cancel')

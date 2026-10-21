@@ -290,7 +290,7 @@ export default function App() {
       {overview?.project && tab === "models" && <ModelView projectId={overview.project} />}
 
       {tab === "params" && <ParamsView />}
-      {tab === "simulate" && <SimulationView />}
+      {overview?.project && tab === "simulate" && <SimulationView projectId={overview.project} />}
       {overview?.project && tab === "compare" && <ModelCompareView projectId={overview.project} />}
 
       {overview?.project && tab === "runs" && <RunView projectId={overview.project} />}

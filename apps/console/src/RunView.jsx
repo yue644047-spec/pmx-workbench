@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+﻿import React, { useCallback, useEffect, useState } from "react";
 import { Button, InlineLoading, InlineNotification, Tag, TextArea } from "@carbon/react";
 import { friendlyDetail } from "./messages.js";
 import { authHeaders } from "./api.js";
@@ -66,6 +66,9 @@ function elapsed_text(run) {
 // 完整结果留在「运行诊断」与任务详情里，不在这里堆 JSON。
 function result_summary(result) {
   if (!result) return "";
+  if (Array.isArray(result.regimens)) {
+    return `结果：${result.regimens.length} 个方案比较`;
+  }
   if (Array.isArray(result.subjects)) {
     return `结果：${result.subjects.length} 个个体的参数`;
   }

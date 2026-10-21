@@ -737,6 +737,8 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     rows = page.locator('[data-testid="sim-table"] tbody tr')
     assert rows.count() == 2, "两个方案没有并列展示"
     assert page.locator('[data-testid="sim-chart"]').count() == 1, "曲线没画出来"
+    assert page.locator('[data-testid="sim-task"]').count() == 1, "执行后没显示运行号"
+    assert "运行 task-" in page.inner_text('[data-testid="sim-task"]')
     pta_text = page.locator('[data-testid="sim-pta"]').first.inner_text()
     assert pta_text.strip().endswith("%"), f"达标概率不是百分比：{pta_text}"
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "simulation.png"), full_page=True)

@@ -99,3 +99,41 @@ def test_worker单轮执行(seeded_engines, project, locked_dataset, session):
     refreshed = RunService(session).task_of(task.id)
     assert refreshed.status == "完成", refreshed.failure_detail
     assert refreshed.result_json["parameters"]["subjects"]
+
+def test_模拟任务不绑定数据集且结果可追溯(seeded_engines, client, project):
+    import json
+
+    params = {"model": {"v1": 35.0, "cl": 2.8},
+              "regimens": [
+                  {"name": "A", "doses": [{"amount": 300.0}], "t_end": 24.0, "points": 25},
+                  {"name": "B", "doses": [{"amount": 150.0}], "t_end": 24.0, "points": 25}],
+              "simulation": {"subjects": 20, "seed": 3, "omega": {"cl": 0.2},
+                             "target": {"metric": "auc", "min": 50.0}}}
+    submitted = client.post(f"{BASE}/run/tasks", headers=ADMIN, json={
+        "project_id": project.id, "task_type": "模型模拟", "engine_code": "MODEL",
+        "params": params, "priority": "生产"})
+    assert submitted.status_code == 201, submitted.text
+    task_id = submitted.json()["data"]["task_id"]
+
+    executed = client.post(f"{BASE}/run/tasks/{task_id}/execute", headers=ADMIN)
+    assert executed.status_code == 200, executed.text
+    data = executed.json()["data"]
+    assert data["status"] == "完成", data
+    assert len(data["result"]["regimens"]) == 2
+    assert data["result"]["regimens"][0]["simulation"]["pta"] >= 0
+
+    detail = client.get(f"{BASE}/run/tasks/{task_id}", headers=ADMIN).json()["data"]
+    assert detail["status"] == "完成" and detail["dataset"] == ""
+    assert detail["result"]["regimens"]
+
+    runs = client.get(f"{BASE}/run/runs", headers=ADMIN,
+                      params={"project_id": project.id}).json()["data"]
+    assert runs[0]["task_id"] == task_id and runs[0]["status"] == "完成"
+    assert runs[0]["dataset"] == ""
+
+
+def test_数据类任务缺数据集被拒(seeded_engines, client, project):
+    rejected = client.post(f"{BASE}/run/tasks", headers=ADMIN, json={
+        "project_id": project.id, "task_type": "NCA", "params": {}})
+    assert rejected.status_code == 409, rejected.text
+    assert "需要锁库数据集" in rejected.text

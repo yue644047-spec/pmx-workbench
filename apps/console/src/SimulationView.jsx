@@ -40,6 +40,7 @@ function Pta({ value }) {
 }
 
 export default function SimulationView({ projectId }) {
+  const [task, setTask] = useState(null);
   const [cl, setCl] = useState("2.8");
   const [v1, setV1] = useState("35");
   const [doseA, setDoseA] = useState("300");
@@ -62,10 +63,10 @@ export default function SimulationView({ projectId }) {
       if (low !== "") target.min = numberOr(low, 0);
       if (high !== "") target.max = numberOr(high, 0);
       const payload = {
-        task_id: `sim-${Date.now()}`,
+        project_id: projectId,
         task_type: "模型模拟",
-        engine_ref: "model@1.0.0",
-        dataset_ref: "adhoc",
+        engine_code: "MODEL",
+        priority: "生产",
         params: {
           model: { v1: numberOr(v1, 35), cl: numberOr(cl, 2.8) },
           regimens: [
@@ -80,16 +81,23 @@ export default function SimulationView({ projectId }) {
           },
         },
       };
-      const body = await fetch("/api/v1/engine/tasks", {
+      const submitted = await fetch("/api/v1/run/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify(payload),
       }).then(readJson);
-      if (body.data.status !== "成功") {
-        throw new Error(body.data.diagnostics?.error || "引擎返回失败");
+      const taskId = submitted.data.task_id;
+      // 提交 → 立即执行指定任务：结果落库、可在「算过的结果」里追溯
+      const body = await fetch(`/api/v1/run/tasks/${encodeURIComponent(taskId)}/execute`, {
+        method: "POST",
+        headers: { ...authHeaders() },
+      }).then(readJson);
+      if (body.data.status !== "完成") {
+        throw new Error(body.data.failure || "引擎返回失败");
       }
-      setRows(body.data.parameters.regimens);
-      setMeta({ model: body.data.parameters.model, engine: body.data.diagnostics?.engine_ref || "model@1.0.0" });
+      setTask({ id: taskId, status: body.data.status });
+      setRows(body.data.result.regimens);
+      setMeta({ model: body.data.result.model, engine: body.data.engine || "MODEL@1.0.0" });
     } catch (err) {
       setError(err.message);
       setRows(null);
@@ -148,6 +156,12 @@ export default function SimulationView({ projectId }) {
       </div>
 
       {error && <InlineNotification kind="error" lowContrast title="模拟被拒" subtitle={error} />}
+
+      {task && (
+        <p className="pmx-muted pmx-sim__task" data-testid="sim-task">
+          运行 {task.id}（{task.status}）：结果已落库，可在「算过的结果」里追溯。
+        </p>
+      )}
 
       {!rows && !error && (
         <p className="pmx-empty" data-testid="sim-empty">

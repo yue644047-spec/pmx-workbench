@@ -73,7 +73,8 @@ class TaskExecutor:
                 task_id=task.id, task_type=task.task_type,
                 engine_ref=registry_ref(engine_code=task.engine_code,
                                         engine_version=task.engine_version),
-                dataset_ref=f"{task.dataset_code}@{task.dataset_version}",
+                dataset_ref=(f"{task.dataset_code}@{task.dataset_version}"
+                             if task.dataset_code else "adhoc"),
                 params=self._params(task),
                 seed=(task.params or {}).get("seed"),
                 priority=task.priority)
