@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Button, InlineLoading, InlineNotification, Tag, TextArea, TextInput } from "@carbon/react";
 import { authHeaders } from "./api.js";
+import { getUserId } from "./auth.js";
 
 
 const STATE_TAG = {
   草稿: "gray",
   待复核: "yellow",
+  待批准: "blue",
   已批准: "green",
   已归档: "green",
   已过期: "red",
@@ -31,9 +33,8 @@ export default function ReportView({ projectId }) {
   const [signatures, setSignatures] = useState(null);
   const [templates, setTemplates] = useState(null);
   const [templateMeta, setTemplateMeta] = useState({});
-  const [reviewer, setReviewer] = useState("u-qa");
-  const [approver, setApprover] = useState("u-head");
   const [reauthCode, setReauthCode] = useState("");
+  const [reviewOpinion, setReviewOpinion] = useState("");
   const [tplCode, setTplCode] = useState("PMX-REPORT");
   const [tplName, setTplName] = useState("临床药理报告模板");
   const [tplSections, setTplSections] = useState("摘要\n方法\n结果\n结论");
@@ -105,7 +106,9 @@ export default function ReportView({ projectId }) {
       });
       const body = await res.json();
       if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
-      setMessage(`${action === "approve" ? "已批准" : "已归档"}：${body.data.report_id ?? current}`);
+      setMessage(action === "review" ? `已复核：${body.data.report_id ?? current}`
+        : action === "approve" ? `已批准：${body.data.report_id ?? current}`
+          : `已归档：${body.data.report_id ?? current}`);
       await loadReports();
       await loadSignatures(current);
       const refreshed = await readJson(`/api/v1/rep/reports/${encodeURIComponent(current)}`);
@@ -423,28 +426,46 @@ export default function ReportView({ projectId }) {
 
       {report && (
         <section className="pmx-section">
-          <h2>审批与归档：{report.report_id}</h2>
+          <h2>复核、批准与归档：{report.report_id}</h2>
+          <p className="pmx-muted">
+            复核人与批准人由**当前登录身份**（{getUserId() || "未登录"}）决定，不接受代填；
+            两步都必须输入动态码（启用二次认证后）。复核与批准不能是同一个人。
+          </p>
+          {detail?.reviewed_by && (
+            <p className="pmx-status-line" data-testid="report-reviewed-by">
+              <Tag type="blue" size="sm">已复核</Tag>
+              <span className="pmx-mono">
+                {detail.reviewed_by} · {detail.reviewed_at?.replace("T", " ").slice(0, 19)}
+                · {detail.review_opinion || "无意见"}
+              </span>
+            </p>
+          )}
           <div className="pmx-lock__form">
-            <TextInput id="rep-reviewer" size="sm" labelText="复核人账号" value={reviewer}
-                       onChange={(e) => setReviewer(e.target.value)} />
-            <TextInput id="rep-approver" size="sm" labelText="批准人账号" value={approver}
-                       onChange={(e) => setApprover(e.target.value)} />
+            <TextInput id="rep-review-opinion" size="sm" labelText="复核意见（可空）"
+                       value={reviewOpinion} onChange={(e) => setReviewOpinion(e.target.value)}
+                       disabled={report.state !== "待复核"} />
             <TextInput id="rep-reauth" size="sm" labelText="动态码（启用二次认证后必填）"
                        value={reauthCode} onChange={(e) => setReauthCode(e.target.value)} />
-            <Button size="sm" kind="secondary" /* 按状态禁用：状态不对的按钮不该看起来可点 */
-            disabled={busy || reviewer === approver || report.state !== "待复核"}
-                    onClick={() => act("approve", { reviewer, approver, signer_name: "批准人",
+            <Button size="sm" kind="tertiary"
+                    disabled={busy || report.state !== "待复核"}
+                    onClick={() => act("review", { opinion: reviewOpinion,
+                                                   reauth_code: reauthCode.trim() })}>
+              复核通过
+            </Button>
+            <Button size="sm" kind="secondary" /* 状态不对的按钮不该看起来可点 */
+                    disabled={busy || report.state !== "待批准"}
+                    onClick={() => act("approve", { signer_name: getUserId(),
                                                    reauth_code: reauthCode.trim() })}>
               批准
             </Button>
             <Button size="sm" disabled={busy || report.state !== "已批准"}
-                    onClick={() => act("archive", { reviewer, approver })}>
+                    onClick={() => act("archive", {})}>
               归档
             </Button>
           </div>
           <p className="pmx-muted">
-            批准需要「待复核」状态，归档需要「已批准」状态；当前状态为「{report.state}」，不适用的按钮已禁用。
-            即使强行调用，服务端仍会按状态机拒绝并给出原因。
+            复核需要「待复核」状态，批准需要「待批准」状态，归档需要「已批准」状态；
+            当前状态为「{report.state}」，不适用的按钮已禁用。服务端仍会按状态机拒绝。
           </p>
         </section>
       )}

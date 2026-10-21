@@ -27,7 +27,8 @@ from ..audit import AuditTrail
 from ..errors import BusinessRule, GateNotReleased, PlatformError, RoleConflict
 from ..gov.quality import QualityGateService, content_hash
 from ..storage import ObjectStore
-from .models import (STATE_APPROVED, STATE_ARCHIVED, STATE_DRAFT, STATE_REVIEW, STATE_STALE,
+from .models import (STATE_APPROVED, STATE_ARCHIVED, STATE_DRAFT, STATE_REVIEW,
+                     STATE_REVIEWED, STATE_STALE,
                      ArchivePackage, Report)
 
 
@@ -149,12 +150,51 @@ class ReportService:
         self.session.flush()
         return report
 
+    def record_review(self, *, report_id: str, reviewer: str, opinion: str = "",
+                      trace_id: str = "") -> Report:
+        """复核人签署（第一步）：签署人由当前登录身份决定，不接受代填。
+
+        复核通过后进入「待批准」，批准人必须是另一个账号；两步各自要求二次认证。
+        """
+        from ..gov.models import utcnow
+        report = self.get(report_id)
+        if report.state != STATE_REVIEW:
+            raise BusinessRule(f"报告当前状态不可复核：{report.state}")
+        if reviewer == report.author:
+            self.audit.record_standalone(actor_id=reviewer, action="deny",
+                                         object_type="report", object_id=report.ref,
+                                         outcome="deny", reason="复核人与编制人重合",
+                                         trace_id=trace_id)
+            raise RoleConflict("复核人不得与编制人相同")
+        report.reviewed_by = reviewer
+        report.reviewed_at = utcnow()
+        report.review_opinion = opinion
+        report.state = STATE_REVIEWED
+        report.opinions = [*report.opinions,
+                           {"actor": reviewer, "text": f"复核通过：{opinion or '无意见'}"}]
+        self.audit.record(actor_id=reviewer, action="approve", object_type="report",
+                          object_id=report.ref, reason="复核签署", trace_id=trace_id,
+                          after={"reviewed_by": reviewer, "opinion": opinion})
+        self.session.flush()
+        return report
+
+    def approve_by_signer(self, *, report_id: str, approver: str,
+                          signer_name: str = "", trace_id: str = "") -> Report:
+        """批准（第二步）：批准人由当前登录身份决定，复核人取第一步记录。"""
+        report = self.get(report_id)
+        if not report.reviewed_by:
+            raise BusinessRule("报告尚未完成复核签署，不能直接批准")
+        return self.approve(report_id=report_id, reviewer=report.reviewed_by,
+                            approver=approver, signer_name=signer_name, trace_id=trace_id)
+
     def approve(self, *, report_id: str, reviewer: str, approver: str,
                 signer_name: str = "", trace_id: str = "") -> Report:
         """四眼批准 + 电子签名绑定版本（验收①②）。"""
         report = self.get(report_id)
-        if report.state != STATE_REVIEW:
+        if report.state not in (STATE_REVIEW, STATE_REVIEWED):
             raise BusinessRule(f"报告当前状态不可批准：{report.state}")
+        if report.reviewed_by:
+            reviewer = report.reviewed_by
         conflicts = []
         if reviewer == report.author:
             conflicts.append("复核人与编制人重合")
@@ -188,6 +228,10 @@ class ReportService:
         report.state = STATE_APPROVED
         from ..gov.models import utcnow
         report.approved_at = utcnow()
+        report.approved_by = approver
+        if not report.reviewed_by:                 # 单步审批路径也把复核人固化下来
+            report.reviewed_by = reviewer
+            report.reviewed_at = report.approved_at
         report.opinions = [*report.opinions,
                            {"actor": reviewer, "text": "复核通过"},
                            {"actor": approver, "text": "批准", "signature": signature.id}]
@@ -199,6 +243,10 @@ class ReportService:
         """④ 任一级拒签 → 回退编制环节并记录拒签意见。"""
         report = self.get(report_id)
         report.state = STATE_DRAFT
+        report.reviewed_by = ""
+        report.reviewed_at = None
+        report.review_opinion = ""
+        report.approved_by = ""
         report.opinions = [*report.opinions, {"actor": actor, "text": f"拒签：{reason}"}]
         self.audit.record_standalone(actor_id=actor, action="deny", object_type="report",
                                      object_id=report.ref, outcome="deny",
@@ -225,10 +273,14 @@ class ReportService:
 
     # ---------------- REP-03 归档（QG7） ----------------
 
-    def archive(self, *, report_id: str, actor: str, reviewer: str, approver: str,
+    def archive(self, *, report_id: str, actor: str,
                 correction_of: str = "", expected_hash: str | None = None,
                 trace_id: str = "") -> ArchivePackage:
         report = self.ensure_approved(report_id=report_id)     # ① 未过审批直接抛错，不产出包
+        # 复核人与批准人取报告上固化的签署记录，归档人无权改写历史签署人
+        reviewer, approver = report.reviewed_by, report.approved_by
+        if not reviewer or not approver:
+            raise BusinessRule("报告缺少复核/批准人记录，不得归档")
         payload = self._package_payload(report)
         digest = content_hash(payload)
 
@@ -264,7 +316,8 @@ class ReportService:
         self.gates.release_dual(
             gate="QG7", object_type="report", object_id=report.id,
             object_version=str(report.version),
-            evidence={"内容哈希": digest, "归档锁定记录": f"{ref.key}@v{ref.version}"},
+            evidence={"内容哈希": digest, "归档锁定记录": f"{ref.key}@v{ref.version}",
+                      "复核人": reviewer},
             author=actor, signatures={"数据管理员": actor, "项目负责人": approver},
             trace_id=trace_id)
         self.audit.record(actor_id=actor, action="create", object_type="archive_package",

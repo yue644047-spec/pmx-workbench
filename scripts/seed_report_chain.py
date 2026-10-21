@@ -45,12 +45,14 @@ with session_scope(get_engine()) as session:
                           values=VALUES, l3=L3, actor="u-dm")
     print("报告已生成:", report.ref, "状态", report.state)
 
-    # 草稿 → 提交审批 → 批准（缺这一步会被业务规则拒绝：当前状态不可批准）
+    # 草稿 → 提交 → 复核签署 → 批准（两步各自绑定当前身份，不能一步代签）
     report = rep.submit_for_approval(report_id=report.id, actor="u-dm")
     print("已提交审批:", report.state)
-    report = rep.approve(report_id=report.id, reviewer="u-qa", approver="u-head",
-                         signer_name="批准人")
+    report = rep.record_review(report_id=report.id, reviewer="u-qa", opinion="数值与 SAP 一致")
+    print("已复核:", report.state)
+    report = rep.approve_by_signer(report_id=report.id, approver="u-head",
+                                   signer_name="批准人")
     print("已批准:", report.state)
 
-    package = rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa", approver="u-head")
+    package = rep.archive(report_id=report.id, actor="u-dm")
     print("已归档:", getattr(package, "ref", package))

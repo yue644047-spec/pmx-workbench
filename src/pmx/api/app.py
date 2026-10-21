@@ -704,6 +704,11 @@ def create_app() -> FastAPI:
             'source_run_id': report.source_run_id, 'supersedes': report.supersedes,
             'content_hash': report.content_hash,
             'created_at': report.created_at.isoformat() if report.created_at else '',
+            'reviewed_by': report.reviewed_by,
+            'reviewed_at': report.reviewed_at.isoformat() if report.reviewed_at else '',
+            'review_opinion': report.review_opinion,
+            'approved_by': report.approved_by,
+            'approved_at': report.approved_at.isoformat() if report.approved_at else '',
             'values': report.values, 'provenance': report.provenance,
             'sections': report.sections,
             'ai_sections': len(ai_sections),
@@ -753,22 +758,43 @@ def create_app() -> FastAPI:
                          'changed': base.sections != current.sections},
         }}
 
+    @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/review')
+    def review_report(report_id: str, body: dict[str, Any],
+                      session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''复核签署（第一步）：复核人 = 当前登录身份，不接受代填。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.review', trace_id=p.trace_id)
+        from ..gov.second_factor import require_reauthentication
+        require_reauthentication(session, user_id=p.user_id,
+                                 code=str(body.get('reauth_code') or ''),
+                                 trace_id=p.trace_id)
+        report = ReportService(session, default_store()).record_review(
+            report_id=report_id, reviewer=p.user_id,
+            opinion=str(body.get('opinion') or ''), trace_id=p.trace_id)
+        return {'data': {'report_id': report.id, 'version': report.version,
+                         'state': report.state, 'reviewed_by': report.reviewed_by}}
+
     @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/approve')
     def approve_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''批准（第二步）：批准人 = 当前登录身份；复核人取第一步记录。'''
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='rep.report.approve', trace_id=p.trace_id)
         from ..gov.second_factor import require_reauthentication
         require_reauthentication(session, user_id=p.user_id,
                                  code=str(body.get('reauth_code') or ''),
                                  trace_id=p.trace_id)
-        report = ReportService(session, default_store()).approve(report_id=report_id, reviewer=body['reviewer'], approver=body['approver'], signer_name=body.get('signer_name', ''), trace_id=p.trace_id)
+        report = ReportService(session, default_store()).approve_by_signer(
+            report_id=report_id, approver=p.user_id,
+            signer_name=body.get('signer_name', '') or p.user_id,
+            trace_id=p.trace_id)
         return {'data': {'report_id': report.id, 'version': report.version, 'state': report.state}}
 
     @app.post(f'/api/{API_VERSION}/rep/reports/{{report_id}}/archive', status_code=201)
     def archive_report(report_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''归档：复核人/批准人取报告上的签署记录，请求体不能代填。'''
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='rep.report.archive', trace_id=p.trace_id)
-        package = ReportService(session, default_store()).archive(report_id=report_id, actor=p.user_id, reviewer=body['reviewer'], approver=body['approver'], expected_hash=body.get('expected_hash'), trace_id=p.trace_id)
+        package = ReportService(session, default_store()).archive(report_id=report_id, actor=p.user_id, expected_hash=body.get('expected_hash'), trace_id=p.trace_id)
         return {'data': {'package_id': package.id, 'object_key': package.object_key, 'content_hash': package.content_hash, 'size': package.size}}
 
     @app.get(f'/api/{API_VERSION}/rep/templates')
@@ -2137,11 +2163,13 @@ def create_app() -> FastAPI:
                           "ref": row.ref})
         pending_reports = session.execute(
             sa_select(Report).where(Report.project_id == project_id,
-                                    Report.state == "待审批")).scalars() \
+                                    Report.state.in_(("待复核", "待批准")))).scalars() \
             if can_read_report else []
         for report in pending_reports:
+            title = (console_copy.INBOX_REPORT_REVIEW_TITLE
+                     if report.state == "待复核" else console_copy.INBOX_REPORT_APPROVE_TITLE)
             items.append({"kind": "report_approve", "target": "report",
-                          "title": console_copy.INBOX_REPORT_TITLE.format(ref=report.ref),
+                          "title": title.format(ref=report.ref),
                           "hint": console_copy.INBOX_REPORT_HINT, "ref": report.ref})
         # 门记录没有 project_id，只能用「本项目的对象集合」过滤：
         # 项目自身 + 它的数据集版本 + 它的报告。不过滤就会把别的项目的门混进来。
@@ -2571,7 +2599,7 @@ def create_app() -> FastAPI:
             steps.append({"code": "run.first", "action": console_copy.NEXT_FIRST_RUN,
                           "target": "intake",
                           "why": "还没算过，看不到图，也不知道结果对不对"})
-        pending = [report for report in reports if report.state == "待审批"]
+        pending = [report for report in reports if report.state in ('待复核', '待批准')]
         if pending:
             steps.append({"code": "report.approve",
                           "action": console_copy.NEXT_APPROVE.format(count=len(pending)),
@@ -2607,7 +2635,7 @@ def create_app() -> FastAPI:
         runs = list(session.execute(sa_select(RunTask).where(RunTask.project_id == project_id)).scalars())
         reports = list(session.execute(sa_select(Report).where(Report.project_id == project_id)).scalars())
         unlocked = [row for row in datasets if not row.locked]
-        pending_reports = [row for row in reports if row.state == '待审批']
+        pending_reports = [row for row in reports if row.state in ('待复核', '待批准')]
         object_ids = {project_id}
         object_ids.update((row.ref for row in datasets))
         object_ids.update((row.ref for row in reports))

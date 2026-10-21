@@ -178,7 +178,8 @@ def test_未定稿的AI起草段落不得进入审批(gen, rep):
 def approved(gen, rep, run_id: str):
     report = gen(run_id=run_id, values=GOOD)
     rep.submit_for_approval(report_id=report.id, actor="u-dm")
-    rep.approve(report_id=report.id, reviewer="u-qa", approver="u-head", signer_name=DISPLAY)
+    rep.record_review(report_id=report.id, reviewer="u-qa")
+    rep.approve_by_signer(report_id=report.id, approver="u-head", signer_name=DISPLAY)
     return report
 
 
@@ -207,7 +208,7 @@ def test_审批后被修改则签名失效且拒绝归档(gen, rep):
     report.values = {**report.values, "AUC_inf": 66.0}      # 悄悄改了报告内容
     rep.session.flush()
     with pytest.raises(PlatformError) as exc:
-        rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa", approver="u-head")
+        rep.archive(report_id=report.id, actor="u-dm")
     assert "签名失效" in str(exc.value)
 
 
@@ -234,15 +235,14 @@ def test_未过审批的报告不得归档且不产出归档包(gen, rep, sessio
 
     report = gen(run_id="ana-30", values=GOOD)
     with pytest.raises(PlatformError):
-        rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa", approver="u-head")
+        rep.archive(report_id=report.id, actor="u-dm")
     assert session.execute(select(ArchivePackage)).scalars().all() == []
 
 
 def test_归档成功且登记QG7门记录(gen, rep, project):
     """验收④：归档动作与 QG7 记录衔接，包在对象锁保护下。"""
     report = approved(gen, rep, "ana-31")
-    package = rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa",
-                          approver="u-head")
+    package = rep.archive(report_id=report.id, actor="u-dm")
     assert package.content_hash and package.object_key.startswith(f"l4/{project.id}/reports/")
     refs = rep.store.versions(package.object_key)
     assert refs and refs[-1].locked
@@ -254,8 +254,7 @@ def test_内容哈希不符时自动重新导出且失败与重试各留审计(g
     """验收③：哈希不符 → 自动重新导出一次；失败与重试各一条审计；仍不符则中止。"""
     report = approved(gen, rep, "ana-32")
     with pytest.raises(PlatformError) as exc:
-        rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa",
-                    approver="u-head", expected_hash="0" * 64)
+        rep.archive(report_id=report.id, actor="u-dm", expected_hash="0" * 64)
     assert "归档中止" in str(exc.value)
     session.commit()
     reasons = [e.reason for e in audit_reader(object_type="report")]
@@ -267,15 +266,14 @@ def test_哈希先核对一致时一次通过不触发重导出(gen, rep):
     """验收③的另一半：调用方先取哈希再发起归档，一次成功。"""
     report = approved(gen, rep, "ana-34")
     expected = rep.preview_hash(report_id=report.id)
-    package = rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa",
-                          approver="u-head", expected_hash=expected)
+    package = rep.archive(report_id=report.id, actor="u-dm", expected_hash=expected)
     assert package.reexport_count == 0 and package.content_hash == expected
 
 
 def test_更正产出新版本并记录更正关系(gen, rep):
     """验收②：原归档包不动，新版本标注更正关系。"""
     report = approved(gen, rep, "ana-33")
-    first = rep.archive(report_id=report.id, actor="u-dm", reviewer="u-qa", approver="u-head")
+    first = rep.archive(report_id=report.id, actor="u-dm")
     corrected = rep.correct(report_id=report.id, actor="u-dm")
     assert corrected.version == report.version + 1
     assert corrected.supersedes == report.ref

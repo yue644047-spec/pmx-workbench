@@ -118,6 +118,9 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("rep.report.read", "系统管理员"),
     ("rep.report.read", "审阅人"),
     ("rep.report.approve", "系统管理员"),
+    # 复核签署与批准分开：复核人只管“内容对不对”，批准人只管“放不放行”
+    ("rep.report.review", "系统管理员"),
+    ("rep.report.review", "审阅人"),
     # 批准权必须伴随阅读权：看不到内容就批准，等于盲签
     ("rep.report.read", "批准人"),
     ("rep.report.approve", "批准人"),

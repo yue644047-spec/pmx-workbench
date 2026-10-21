@@ -13,6 +13,7 @@ from ..db import Base
 from ..gov.models import utcnow
 
 STATE_DRAFT, STATE_REVIEW, STATE_APPROVED = "草稿", "待复核", "已批准"
+STATE_REVIEWED = "待批准"          # 复核人已签署，等待批准人
 STATE_STALE, STATE_ARCHIVED = "已过期", "已归档"
 
 # 报告模板（REP-01）：版本只增不改，生效版本每 code 只有一个
@@ -42,6 +43,12 @@ class Report(Base):
     supersedes: Mapped[str] = mapped_column(default="")                  # 更正关系
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     approved_at: Mapped[datetime | None] = mapped_column(default=None)
+    # 复核签署：由**当前登录身份**写入，批准时必须与批准人不同（Part 11 11.200）
+    reviewed_by: Mapped[str] = mapped_column(default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(default=None)
+    review_opinion: Mapped[str] = mapped_column(default="")
+    # 批准人同样固化在报告上：归档时直接取这两条记录，不再由请求体代填
+    approved_by: Mapped[str] = mapped_column(default="")
 
     @property
     def ref(self) -> str:
