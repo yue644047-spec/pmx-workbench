@@ -1,4 +1,4 @@
-﻿import React, { useState } from "react";
+import React, { useState } from "react";
 import { Button, InlineNotification, Select, SelectItem, TextInput } from "@carbon/react";
 import { authHeaders } from "./api.js";
 
@@ -54,6 +54,24 @@ export default function SimulationView({ projectId }) {
   const [meta, setMeta] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [report, setReport] = useState(null);
+  const [reportError, setReportError] = useState(null);
+
+  async function draftReport() {
+    setReport(null);
+    setReportError(null);
+    try {
+      const body = await fetch("/api/v1/rep/reports/from-run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ run_id: task.id }),
+      }).then(readJson);
+      setReport(body.data.report_id);
+    } catch (err) {
+      // QG5 未放行时如实显示原因：报告不是点一下就能出的
+      setReportError(err.message);
+    }
+  }
 
   async function run() {
     setBusy(true);
@@ -153,7 +171,21 @@ export default function SimulationView({ projectId }) {
         <Button size="sm" disabled={busy} data-testid="sim-run" onClick={run}>
           {busy ? "模拟中…" : "比较并模拟"}
         </Button>
+        {task && (
+          <Button kind="tertiary" size="sm" data-testid="sim-report" onClick={draftReport}>
+            起草报告草稿
+          </Button>
+        )}
       </div>
+
+      {report && (
+        <InlineNotification kind="success" lowContrast title="报告草稿已生成"
+                            subtitle={`${report}（可在「报告」里查看）`} />
+      )}
+      {reportError && (
+        <InlineNotification kind="error" lowContrast title="还不能起草报告"
+                            subtitle={reportError} />
+      )}
 
       {error && <InlineNotification kind="error" lowContrast title="模拟被拒" subtitle={error} />}
 

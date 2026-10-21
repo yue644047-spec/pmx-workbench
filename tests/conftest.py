@@ -153,3 +153,12 @@ def client(engine, seeded):
     from pmx.api.app import create_app
     with TestClient(create_app()) as c:
         yield c
+
+@pytest.fixture()
+def seeded_engines(seeded):
+    """在基线库里注册内置引擎（需要跑队列/模拟的用例显式请求它）。"""
+    from pmx.bootstrap import _register_engines
+
+    _register_engines(seeded, {})
+    seeded.commit()
+    return seeded

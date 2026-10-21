@@ -741,6 +741,71 @@ def create_app() -> FastAPI:
         row = ReviewService(session).release(review_id=review_id, reviewer=body['reviewer'], approver=body['approver'], trace_id=p.trace_id)
         return {'data': {'review_id': row.id, 'state': row.state}}
 
+    @app.post(f'/api/{API_VERSION}/ana/plans', status_code=201)
+    def create_plan(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''ANA-14 的起点：先有预定分析计划（SAP），评审才有对照物。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.plan', trace_id=p.trace_id)
+        plan = ReviewService(session).create_plan(project_id=body['project_id'],
+                                                  items=body['items'], author=p.user_id,
+                                                  trace_id=p.trace_id)
+        return {'data': {'plan_id': plan.id, 'state': plan.status}}
+
+    @app.post(f'/api/{API_VERSION}/ana/reviews', status_code=201)
+    def open_review(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''为一次运行开评审：之后提交结果、四眼放行，才轮到报告。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.submit', trace_id=p.trace_id)
+        review = ReviewService(session).open_review(run_id=body['run_id'],
+                                                    plan_id=body.get('plan_id', ''),
+                                                    author=p.user_id, trace_id=p.trace_id)
+        return {'data': {'review_id': review.id, 'state': review.state}}
+
+    @app.post(f'/api/{API_VERSION}/ana/reviews/{{review_id}}/submit')
+    def submit_review(review_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''提交结果并与 SAP 对照：不一致且无已确认偏离 → 拒绝。'''
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.submit', trace_id=p.trace_id)
+        row = ReviewService(session).submit(review_id=review_id, results=body['results'],
+                                            actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {'review_id': row.id, 'state': row.state,
+                         'mismatches': row.mismatches}}
+
+    @app.get(f'/api/{API_VERSION}/ana/reviews/{{review_id}}')
+    def get_review(review_id: str, session=Depends(session_dep), p: Principal=Depends(principal)):
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.read', trace_id=p.trace_id)
+        row = ReviewService(session).get(review_id)
+        return {'data': {'review_id': row.id, 'run_id': row.run_id, 'state': row.state,
+                         'mismatches': row.mismatches or [],
+                         'reviewer': row.reviewer, 'approver': row.approver}}
+
+    @app.post(f'/api/{API_VERSION}/rep/reports/from-run', status_code=201)
+    def report_from_run(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''从一次已放行的模拟运行起草报告：取值与溯源都由运行结果生成。
+
+        QG5 未放行时由报告服务拦下（409），不在这里另开旁路。
+        '''
+
+        from ..run.models import RunTask
+        from ..rep.from_run import values_from_run
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='rep.report.generate', trace_id=p.trace_id)
+        task = session.get(RunTask, body['run_id'])
+        if task is None:
+            raise PlatformError(f'运行不存在：{body["run_id"]}')
+        values, l3, sections = values_from_run(task)
+        report = ReportService(session, default_store()).generate(
+            project_id=task.project_id, template_version=body.get('template_version', 'simulation-v1'),
+            run_id=task.id, values=values, l3=l3, actor=p.user_id, sections=sections,
+            trace_id=p.trace_id)
+        return {'data': {'report_id': report.id, 'version': report.version,
+                         'state': report.state, 'content_hash': report.content_hash}}
+
     @app.post(f'/api/{API_VERSION}/rep/reports', status_code=201)
     def generate_report(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         gov = GovernanceService(session)

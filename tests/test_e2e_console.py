@@ -741,6 +741,11 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     assert "运行 task-" in page.inner_text('[data-testid="sim-task"]')
     pta_text = page.locator('[data-testid="sim-pta"]').first.inner_text()
     assert pta_text.strip().endswith("%"), f"达标概率不是百分比：{pta_text}"
+
+    # 报告不是点一下就有：QG5 未放行时必须如实说原因
+    page.locator('[data-testid="sim-report"]').click()
+    page.wait_for_timeout(2500)
+    assert "QG5" in page.inner_text("body"), "未放行时没有给出 QG5 拦截原因"
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "simulation.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()

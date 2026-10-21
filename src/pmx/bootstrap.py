@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """初始化基线：把 P1 开工所必需的最小治理数据装进去。
 
 装什么（依据技术方案 5.1/5.2/5.4）：
@@ -118,6 +118,13 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("ana.nca.run", "建模科学家"),
     ("ana.review.release", "系统管理员"),
     ("ana.review.release", "审阅人"),
+    ("ana.review.plan", "系统管理员"),
+    ("ana.review.plan", "建模科学家"),
+    ("ana.review.submit", "系统管理员"),
+    ("ana.review.submit", "建模科学家"),
+    ("ana.review.read", "系统管理员"),
+    ("ana.review.read", "建模科学家"),
+    ("ana.review.read", "审阅人"),
     # 报告链（S1 收口）：成文 → 审批 → 归档
     ("rep.report.generate", "系统管理员"),
     ("rep.report.generate", "建模科学家"),
