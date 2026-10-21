@@ -9,6 +9,7 @@ import { authHeaders } from "./api.js";
 export default function NotificationView({ projectId }) {
   const [items, setItems] = useState(null);
   const [meta, setMeta] = useState({});
+  const [auditAlerts, setAuditAlerts] = useState([]);
   const [onlyFailed, setOnlyFailed] = useState(false);
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
@@ -26,6 +27,15 @@ export default function NotificationView({ projectId }) {
       })
       .then((body) => { setItems(body.data || []); setMeta(body.meta || {}); setError(null); })
       .catch((err) => setError(err.message));
+  }, [projectId, version]);
+
+  // 审计链告警是平台级、不属于某个项目；没有审计读权限时安静忽略（403 不报错）
+  useEffect(() => {
+    if (!projectId) return;
+    fetch("/api/v1/gov/audit/checks?limit=50", { headers: authHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body) => setAuditAlerts((body?.data || []).filter((item) => !item.ok)))
+      .catch(() => setAuditAlerts([]));
   }, [projectId, version]);
 
   const retry = async (recordId) => {
@@ -87,7 +97,36 @@ export default function NotificationView({ projectId }) {
         <div><dt>记录总数</dt><dd className="pmx-mono">{meta.total ?? items.length}</dd></div>
         <div><dt>排队超时</dt><dd className="pmx-mono">{meta.queue_timeout ?? 0}</dd></div>
         <div><dt>投递失败</dt><dd className="pmx-mono">{meta.delivery_failures ?? 0}</dd></div>
+        <div><dt>平台审计告警</dt><dd className="pmx-mono">{auditAlerts.length}</dd></div>
       </dl>
+
+      {auditAlerts.length > 0 && (
+        <div className="pmx-audit-alerts" data-testid="notification-audit-alerts">
+          <h3>平台审计告警</h3>
+          <p className="pmx-warn">
+            例行校验发现审计链断裂。这里只读展示，处置请到「审计记录」屏复核。
+          </p>
+          <div className="pmx-table-wrap">
+            <table className="pmx-table">
+              <thead>
+                <tr><th>校验时间</th><th>执行人</th><th>断链位置</th><th>检查条数</th></tr>
+              </thead>
+              <tbody>
+                {auditAlerts.map((item) => (
+                  <tr key={item.seq} className="pmx-row">
+                    <td className="pmx-mono">
+                      {item.checked_at?.replace("T", " ").slice(0, 19)}
+                    </td>
+                    <td className="pmx-mono">{item.actor}</td>
+                    <td><Tag type="red" size="sm">{`seq ${item.broken_seq}`}</Tag></td>
+                    <td className="pmx-mono">{item.checked_events ?? "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="pmx-actions">
         <Button size="sm" kind={onlyFailed ? "primary" : "tertiary"}

@@ -414,6 +414,7 @@ def test_通知中心能看到通道状态与空态(served_app, browser):
     assert page.locator('[data-testid="notification-center"]').count() == 1, "通知屏没渲染"
     summary = page.inner_text('[data-testid="notification-summary"]')
     assert "排队超时" in summary and "投递失败" in summary
+    assert "平台审计告警" in summary
     assert "外部通知通道未配置" in page.inner_text("body")
     assert "还没有通知" in page.inner_text("body")
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "notifications.png"), full_page=True)

@@ -6,8 +6,8 @@
 | 维度 | 数量 | 口径 |
 | --- | --- | --- |
 | 路由 | 133 条 | `create_app()` 实际注册的路由数（含静态与探针） |
-| 测试函数 | 720 个 | `tests/test_*.py` 里 `test_` 开头的函数，AST 统计 |
+| 测试函数 | 722 个 | `tests/test_*.py` 里 `test_` 开头的函数，AST 统计 |
 | 测试文件 | 89 个 | 同上 |
-| 后端代码 | 15965 行 | `src/pmx/**/*.py` 行数 |
-| 前端代码 | 7141 行 | `apps/console/src` 下 jsx/js/css 行数 |
+| 后端代码 | 15986 行 | `src/pmx/**/*.py` 行数 |
+| 前端代码 | 7180 行 | `apps/console/src` 下 jsx/js/css 行数 |
 | 数值内核 | 1027 行 | `engines/` 下 C++ 源码行数 |

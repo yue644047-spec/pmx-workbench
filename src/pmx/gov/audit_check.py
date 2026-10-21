@@ -57,3 +57,24 @@ def recent_checks(session, *, limit: int = 20) -> list[dict]:
             "duration_ms": payload.get("duration_ms"),
         })
     return results
+
+
+def main() -> int:
+    """命令行入口：供 cron / 计划任务调用。
+
+    退出码就是结论：0=链完整，2=断链（1 留给 Python 自身异常）。
+    输出一行 JSON，便于日志系统直接采集。
+    """
+    import os
+
+    from ..db import get_engine, session_scope
+
+    actor = os.environ.get("PMX_AUDIT_ACTOR", "system:cron")
+    with session_scope(get_engine()) as session:
+        result = run_check(session, actor=actor)
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0 if result["ok"] else 2
+
+
+if __name__ == "__main__":                       # pragma: no cover - CLI 入口
+    raise SystemExit(main())

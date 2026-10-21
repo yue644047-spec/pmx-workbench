@@ -10,6 +10,12 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from sqlalchemy import func, select, text
 
 from pmx.api.app import API_VERSION
@@ -18,6 +24,16 @@ from pmx.db import get_engine, session_scope
 
 BASE = f"/api/{API_VERSION}"
 ADMIN = {"X-User-Id": "admin"}
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cli(**overrides: str) -> subprocess.CompletedProcess:
+    """用当前测试库跑一次 CLI（模拟 cron 调用）。"""
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"),
+           "PMX_DB_URL": str(get_engine().url)}
+    env.update(overrides)
+    return subprocess.run([sys.executable, "-m", "pmx.gov.audit_check"],
+                          capture_output=True, text=True, env=env, cwd=ROOT, timeout=120)
 
 
 def _max_seq() -> int:
@@ -95,3 +111,25 @@ def test_审计员可以执行例行校验(client):
     response = client.post(f"{BASE}/gov/audit/checks", headers={"X-User-Id": "u-audit"})
     assert response.status_code == 200, response.text
     assert response.json()["data"]["ok"] is True
+
+
+# ---------------- CLI（cron 入口） ----------------
+
+def test_CLI完整链退出码0并输出JSON(client):
+    completed = _cli(PMX_AUDIT_ACTOR="system:nightly")
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True and payload["checked_events"] >= 1
+    assert any(event.actor_id == "system:nightly" for event in _audit_checks())
+
+
+def test_CLI断链退出码2(client):
+    target = _max_seq()
+    with get_engine().begin() as connection:
+        connection.execute(text("UPDATE gov_audit_event SET reason = 'tampered' "
+                                "WHERE seq = :seq"), {"seq": target})
+
+    completed = _cli()
+    assert completed.returncode == 2, completed.stderr
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is False and payload["broken_seq"] == target
