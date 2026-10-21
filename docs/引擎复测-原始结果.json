@@ -1,0 +1,90 @@
+{
+  "dataset": "D:\\app\\pmx-workbench\\working\\reproduce\\Theoph.csv",
+  "rows": 132,
+  "subjects": 12,
+  "engines": {
+    "nca": {
+      "status": "成功",
+      "subjects": 12,
+      "s1_auc_inf": 216.61193303822577,
+      "s1_params": {
+        "Cmax": 10.5,
+        "Tmax": 1.12,
+        "AUC_last": 148.92305,
+        "lambda_z": 0.048456996965774914,
+        "half_life": 14.304377571096984,
+        "AUC_inf": 216.61193303822577,
+        "AUC_extrap_ratio": 0.31248916940453436
+      },
+      "clf_mean_from_nca": 2.762,
+      "warnings": []
+    },
+    "nlme": {
+      "status": "成功",
+      "cl": 2.649919717185756,
+      "ofv": 836.5228476893739,
+      "converged": true,
+      "notes": [
+        "FO 偏差 +1.00% / RMSE 10.3% / ±20% 内 96%（100 次重复、20 个体、σ=10%）"
+      ]
+    },
+    "bayes": {
+      "status": "成功",
+      "CL_median": 1.5171285744472618,
+      "CL_ci": [
+        1.060130957285166,
+        1.8858152658434644
+      ],
+      "V_median": 35.34775709076135,
+      "V_ci": [
+        33.01736678673574,
+        36.517972347524626
+      ],
+      "acceptance": 0.9113333333333333
+    },
+    "pbpk": {
+      "status": "成功",
+      "vss": 38.6,
+      "final_central": 47.28837633327619,
+      "points": 97,
+      "diagnostics": {
+        "module": "builtin-adapter",
+        "engine_ref": "pbpk@1.0.0",
+        "kernel_build": "pmx-core/0.1.0+zig-c++20"
+      }
+    },
+    "pbbm": {
+      "status": "成功",
+      "fraction_absorbed": 0.9836556223902452,
+      "central_final": 7.502302220237942,
+      "diagnostics": {
+        "module": "builtin-adapter",
+        "engine_ref": "pbbm@1.0.0",
+        "kernel_build": "pmx-core/0.1.0+zig-c++20"
+      }
+    },
+    "qsp": {
+      "status": "成功",
+      "receptor_final": 9.999999995096548,
+      "biomarker_peak_ratio": 2.141301306518961,
+      "drug_final": 8.602135693936961e-09
+    },
+    "optimize": {
+      "status": "成功",
+      "x": [
+        2.500000000349445,
+        -1.000000000139778
+      ],
+      "f": 1.41649630382119e-19,
+      "converged": true,
+      "iterations": 1
+    }
+  },
+  "lock": {
+    "locked": true,
+    "signers": {
+      "数据管理员": "u-dm",
+      "项目负责人": "u-owner"
+    }
+  }
+}
