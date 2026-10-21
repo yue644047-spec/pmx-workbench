@@ -30,6 +30,19 @@ def allow_dev_identity() -> bool:
     return os.getenv("PMX_ENV", "DEV").upper() in {"DEV", "TEST"}
 
 
+def require_password() -> bool:
+    """是否强制口令登录。
+
+    显式开关 PMX_REQUIRE_PASSWORD 优先；不设时 VAL/PROD 强制、DEV/TEST 不强制。
+    这样现有单机演示仍可无口令进入，但只要环境标成 VAL/PROD，
+    没有口令的账号就无法登录——避免「开发方便」变成生产漏洞。
+    """
+    raw = os.getenv("PMX_REQUIRE_PASSWORD")
+    if raw is not None:
+        return raw.strip().lower() in _TRUE_WORDS
+    return os.getenv("PMX_ENV", "DEV").upper() in {"VAL", "PROD"}
+
+
 @dataclass(frozen=True)
 class Settings:
     env: str = field(default_factory=lambda: os.getenv("PMX_ENV", "DEV"))
@@ -40,6 +53,7 @@ class Settings:
     trust_gateway_only: bool = field(
         default_factory=lambda: os.getenv("PMX_TRUST_GATEWAY_ONLY", "1") == "1")
     allow_dev_identity: bool = field(default_factory=allow_dev_identity)
+    require_password: bool = field(default_factory=require_password)
 
     @property
     def is_dev(self) -> bool:

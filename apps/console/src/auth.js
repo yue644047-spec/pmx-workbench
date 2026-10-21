@@ -37,11 +37,26 @@ export function clearSession() {
   }
 }
 
-export async function login(userId) {
+export async function login(userId, password = "") {
   const res = await fetch("/api/v1/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ user_id: userId }),
+    body: JSON.stringify({ user_id: userId, password }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`${body.code || res.status}：${body.detail || body.title || res.statusText}`);
+  }
+  setSession(body.data.token, body.data.user_id);
+  return body.data;
+}
+
+// 首次登录/管理员重置后：必须改口令，改完换发全权令牌
+export async function changeOwnPassword(oldPassword, newPassword) {
+  const res = await fetch("/api/v1/auth/password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` },
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {

@@ -168,6 +168,12 @@ def create_app() -> FastAPI:
                 raise Unauthenticated(str(exc)) from exc
             user_id = token.user_id
             request.state.auth_source = token.source
+            if getattr(token, "scope", "full") != "full":
+                allowed = {f"/api/{API_VERSION}/auth/password",
+                           f"/api/{API_VERSION}/auth/me",
+                           f"/api/{API_VERSION}/auth/logout"}
+                if request.url.path not in allowed:
+                    raise Unauthorized("必须先修改初始口令后才能继续")
         elif x_user_id and get_settings().allow_dev_identity:
             # DEV 身份注入：仅开发/测试使用，trace 里标明来源便于审计区分
             user_id = x_user_id
@@ -206,7 +212,27 @@ def create_app() -> FastAPI:
         user = gov.create_user(user_id=body["user_id"], display_name=body.get("display_name", ""),
                                department=body.get("department", ""),
                                qualified=bool(body.get("qualified", False)), actor=p.user_id)
-        return {"data": {"user_id": user.id, "active": user.active}}
+        password = str(body.get("password") or "")
+        if password:
+            from ..gov.passwords import PasswordService
+            # 管理员设的初始口令必须首登修改
+            PasswordService(session).set_password(user_id=user.id, password=password,
+                                                  actor=p.user_id, must_change=True,
+                                                  trace_id=p.trace_id)
+        return {"data": {"user_id": user.id, "active": user.active,
+                         "must_change_password": bool(password)}}
+
+    @app.post(f"/api/{API_VERSION}/gov/users/{{user_id}}/password")
+    def reset_password(user_id: str, body: dict[str, Any], session=Depends(session_dep),
+                       p: Principal = Depends(principal)):
+        '''管理员重置口令：强制对方下次登录先改口令。返回体不含口令与哈希。'''
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability="gov.user.create", trace_id=p.trace_id)
+        from ..gov.passwords import PasswordService
+        PasswordService(session).set_password(
+            user_id=user_id, password=str(body.get("password") or ""), actor=p.user_id,
+            must_change=True, trace_id=p.trace_id)
+        return {"data": {"user_id": user_id, "must_change_password": True}}
 
     @app.post(f"/api/{API_VERSION}/gov/users/{{user_id}}/roles", status_code=201)
     def grant_role(user_id: str, body: dict[str, Any], session=Depends(session_dep),
@@ -2240,17 +2266,42 @@ def create_app() -> FastAPI:
 
     @app.post(f'/api/{API_VERSION}/auth/login')
     def auth_login(body: dict, session=Depends(session_dep)):
-        '''按 user_id 发令牌（本版无口令，见 gov/auth.py 的边界说明）。'''
+        '''口令登录。
+
+        - 账号已设置口令：必须校验，失败 5 次锁定 15 分钟；
+        - 账号未设口令：DEV/TEST 仍按账号发令牌（演示路径）；
+          VAL/PROD（或 `PMX_REQUIRE_PASSWORD=1`）直接拒绝；
+        - 管理员设置的初始口令登录后只能改口令（受限令牌）。
+        '''
 
         from ..gov.auth import STORE
+        from ..gov.passwords import PasswordService
         user_id = (body.get('user_id') or '').strip()
         if not user_id:
             raise BusinessRule('缺少 user_id')
-        user = session.get(User, user_id)
-        if user is None or not user.active:
-            raise Unauthenticated('账号不存在或已停用')
-        token = STORE.issue(user_id)
-        return {'data': {'token': token.value, 'user_id': user_id, 'expires_at': token.expires_at, 'note': '本版无口令认证，仅用于区分同一台机器上的不同人'}}
+        user = PasswordService(session).authenticate(
+            user_id=user_id, password=str(body.get('password') or ''))
+        scope = 'password_change' if user.must_change_password else 'full'
+        token = STORE.issue(user_id, scope=scope)
+        return {'data': {'token': token.value, 'user_id': user_id,
+                         'expires_at': token.expires_at, 'scope': scope,
+                         'must_change_password': user.must_change_password,
+                         'note': ('必须先修改初始口令' if user.must_change_password
+                                  else '口令登录' if user.password_hash
+                                  else '本账号未设置口令（仅 DEV/TEST 演示）')}}
+
+    @app.post(f'/api/{API_VERSION}/auth/password')
+    def auth_change_password(body: dict, session=Depends(session_dep),
+                             p: Principal=Depends(principal)):
+        '''修改自己的口令；成功后换发全权令牌。'''
+        from ..gov.auth import STORE
+        from ..gov.passwords import PasswordService
+        PasswordService(session).change_password(
+            user_id=p.user_id, old_password=str(body.get('old_password') or ''),
+            new_password=str(body.get('new_password') or ''), trace_id=p.trace_id)
+        token = STORE.issue(p.user_id)
+        return {'data': {'token': token.value, 'expires_at': token.expires_at,
+                         'user_id': p.user_id, 'must_change_password': False}}
 
     @app.get(f'/api/{API_VERSION}/auth/me')
     def auth_me(request: Request, session=Depends(session_dep), p: Principal=Depends(principal)):

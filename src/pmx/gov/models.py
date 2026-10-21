@@ -54,6 +54,13 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     disabled_at: Mapped[datetime | None] = mapped_column(default=None)
     session_epoch: Mapped[int] = mapped_column(default=0)      # 递增即让既有会话在下次刷新时失效
+    # 口令（Part 11 / 11.100 / 11.300）：只存 PBKDF2 派生值与随机盐，不存明文
+    password_hash: Mapped[str] = mapped_column(default="")
+    password_salt: Mapped[str] = mapped_column(default="")
+    password_updated_at: Mapped[datetime | None] = mapped_column(default=None)
+    failed_attempts: Mapped[int] = mapped_column(default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(default=None)
+    must_change_password: Mapped[bool] = mapped_column(default=False)
 
     roles: Mapped[list["UserRole"]] = relationship(back_populates="user",
                                                    cascade="all, delete-orphan")
