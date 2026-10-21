@@ -79,3 +79,7 @@ class RunTask(Base):
     cancel_reason: Mapped[str] = mapped_column(default="")
     started_at: Mapped[datetime | None] = mapped_column(default=None)
     finished_at: Mapped[datetime | None] = mapped_column(default=None)
+    # 执行结果（RUN-01 的「结果」不再只存在于引擎日志里）
+    result_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    failure_detail: Mapped[str] = mapped_column(default="")
+    executed_by: Mapped[str] = mapped_column(default="")

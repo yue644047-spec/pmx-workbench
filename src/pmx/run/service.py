@@ -132,6 +132,13 @@ class RunService:
         if priority not in PRIORITIES:
             raise BusinessRule(f"未知优先级：{priority}（限 {PRIORITIES}）")
         engine_code = engine_code or ENGINE_FOR_TASK[task_type]
+        if not engine_version:
+            # 只注册了一个版本就用它（内置引擎即如此）；多版本时必须显式指定，
+            # 不按「就近版本」猜——代偿会让结果与审计对不上。
+            versions = list(self.session.execute(
+                select(Engine.version).where(Engine.engine_code == engine_code)).scalars())
+            if len(versions) == 1:
+                engine_version = versions[0]
 
         # ① 数据集物理拦截：未过 QG2 一律拒绝，并在审计里留下拒绝事件
         try:
@@ -266,6 +273,11 @@ class RunService:
 
         self.task_of(task_id)
         return RunLogger(self.session, self.store).timeline(task_id=task_id)
+
+    def record_event(self, task: RunTask, *, stage: str, message: str,
+                     level: str = "info", fields: dict[str, Any] | None = None) -> None:
+        """公开的运行事件入口：执行器与取消/重跑共用同一条日志链。"""
+        self._log(task, stage=stage, level=level, message=message, fields=fields)
 
     def _log(self, task: RunTask, *, stage: str, level: str, message: str,
              fields: dict[str, Any] | None = None) -> None:

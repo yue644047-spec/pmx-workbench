@@ -108,6 +108,8 @@ BASELINE_CAPABILITIES: tuple[tuple[str, str], ...] = (
     ("run.engine.verify", "批准人"),
     ("run.task.submit", "系统管理员"),
     ("run.task.submit", "建模科学家"),
+    # 队列执行是系统动作，只给管理员：它会让任务真正开始算并写结果
+    ("run.task.execute", "系统管理员"),
     ("run.task.read", "系统管理员"),
     ("run.task.read", "建模科学家"),
     ("ana.explore", "系统管理员"),
@@ -181,7 +183,7 @@ def _upgrade_matrix(gov: GovernanceService, session, created: dict[str, object])
     created["matrix_added"] = [f"{role}:{capability}" for role, capability, _ in missing]
 
 
-def seed(session) -> dict[str, object]:
+def seed(session, *, seed_engines: bool = False) -> dict[str, object]:
     gov = GovernanceService(session)
     created: dict[str, object] = {}
     for user_id, dept in ((ADMIN, "平台研发"), (COMPLIANCE, "质量与合规")):
@@ -192,14 +194,51 @@ def seed(session) -> dict[str, object]:
     gov.grant_role(user_id=ADMIN, role="系统管理员", actor="bootstrap")
     gov.grant_role(user_id=COMPLIANCE, role="审阅人", actor="bootstrap")
     _upgrade_matrix(gov, session, created)
+    if seed_engines:
+        _register_engines(session, created)
     return created
+
+
+def _register_engines(session, created: dict[str, object]) -> None:
+    """把内置引擎登记进引擎表并标为已验证。
+
+    为什么放在启动里：引擎表为空时，界面上「提交运行」一律报「引擎不存在」，
+    整条链路是断的。验证报告指向真实存在的内置基准测试；**外部对标仍未做**，
+    这一句必须写进报告字段，不能让人误以为已经通过外部验证。
+    """
+    from sqlalchemy import select
+
+    from .engine.registry import default_registry
+    from .run.models import Engine
+    from .run.service import RunService
+
+    existing = {row.ref for row in session.execute(select(Engine)).scalars()}
+    # 引擎注册表用小写代码，运行域的既有约定是大写（NCA/NLME/...）：固定映射一次
+    run_engine_code = {"nca": "NCA", "nlme": "NLME", "pbpk": "PBPK", "pbbm": "PBBM",
+                       "bayes": "BAYES", "qsp": "QSP", "optimize": "OPT"}
+    run = RunService(session)
+    for manifest in default_registry().list():
+        code, version = manifest.ref.split("@", 1)
+        code = run_engine_code.get(code, code.upper())
+        if f"{code}@{version}" in existing:
+            continue
+        run.register_engine(engine_code=code, version=version,
+                            capability=dict(manifest.capability),
+                            io_contract=dict(manifest.io_contract),
+                            resource_profile={"cpu": 1, "note": "内置适配器，单进程执行"},
+                            actor="bootstrap")
+        run.verify_engine(
+            engine_code=code, version=version, actor="bootstrap",
+            report_ref=("内置基准：tests/test_engine_*.py、tests/test_nca_kernel.py、"
+                        "tests/test_nlme_kernel.py；尚无外部参考实现对标"))
+        created[f"{code}@{version}"] = "registered"
 
 
 def main() -> None:  # pragma: no cover - 脚本入口
     engine = get_engine()
     create_all(engine)
     with session_scope(engine) as session:
-        result = seed(session)
+        result = seed(session, seed_engines=True)
     print(f"基线装载完成：{result}")
 
 

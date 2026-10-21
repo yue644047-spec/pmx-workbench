@@ -62,8 +62,24 @@ function elapsed_text(run) {
   return "—";
 }
 
-function read_json(response) {
-  return response.json().then((body) => {
+// 结果概览：不同引擎返回的字段不同，这里只挑人一眼能看懂的摘要，
+// 完整结果留在「运行诊断」与任务详情里，不在这里堆 JSON。
+function result_summary(result) {
+  if (!result) return "";
+  if (Array.isArray(result.subjects)) {
+    return `结果：${result.subjects.length} 个个体的参数`;
+  }
+  if (result.cl !== undefined) {
+    return `结果：CL ${Number(result.cl).toFixed(3)} L/h · OFV ${Number(result.ofv).toFixed(1)}`;
+  }
+  if (result.fraction_absorbed !== undefined) {
+    return `结果：吸收分数 ${(result.fraction_absorbed * 100).toFixed(1)}%`;
+  }
+  const keys = Object.keys(result);
+  return keys.length ? `结果字段：${keys.slice(0, 4).join("、")}` : "";
+}
+
+function read_json(response) {  return response.json().then((body) => {
     if (!response.ok) {
       throw new Error(`${body.code || response.status}：${friendlyDetail(body.detail) || response.statusText}`);
     }
@@ -122,6 +138,32 @@ export default function RunView({ projectId }) {
     return () => { alive = false; };
   }, [current, refresh]);
 
+  async function dispatch_queue() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await fetch("/api/v1/run/queue/dispatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ limit: 5 }),
+      });
+      const parsed = await read_json(response);
+      const done = parsed.data || [];
+      setNotice({
+        kind: "success",
+        text: done.length
+          ? `本轮执行 ${done.length} 条：` + done.map((item) => `${item.task_id}（${item.status}）`).join("、")
+          : "队列为空：没有可执行的排队任务",
+      });
+      setRefresh((value) => value + 1);
+      load_runs();
+    } catch (err) {
+      setNotice({ kind: "error", text: err.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function act(path, body) {
     setBusy(true);
     setNotice(null);
@@ -170,10 +212,16 @@ export default function RunView({ projectId }) {
       <section className="pmx-section" data-testid="run-list">
         <div className="pmx-section__head">
           <h2>运行（{runs.length}）</h2>
-          <span className="pmx-muted">
-            {runs.filter((run) => run.status === "运行中").length} 个在跑 ·{" "}
-            {runs.filter((run) => run.status === "排队中").length} 个排队
-          </span>
+          <div className="pmx-inline">
+            <span className="pmx-muted">
+              {runs.filter((run) => run.status === "运行中").length} 个在跑 ·{" "}
+              {runs.filter((run) => run.status === "排队中").length} 个排队
+            </span>
+            <Button kind="ghost" size="sm" disabled={busy}
+                    data-testid="run-dispatch" onClick={dispatch_queue}>
+              执行队列
+            </Button>
+          </div>
         </div>
         <p className="pmx-muted">
           「尝试」是同一份输入跑的第几次：重跑会新建一次尝试，原记录不动，方便对比两次结果。
@@ -201,6 +249,15 @@ export default function RunView({ projectId }) {
                   )}
                   {run.status === "已取消" && run.cancel_reason && (
                     <div className="pmx-muted">原因：{run.cancel_reason}</div>
+                  )}
+                  {run.status === "失败" && run.failure && (
+                    <div className="pmx-warn" title={run.failure}>
+                      失败原因：{run.failure.slice(0, 60)}
+                      {run.failure.length > 60 ? "…" : ""}
+                    </div>
+                  )}
+                  {run.status === "完成" && result_summary(run.result) && (
+                    <div className="pmx-muted">{result_summary(run.result)}</div>
                   )}
                 </td>
                 <td className="pmx-mono">第 {run.attempt || 1} 次</td>

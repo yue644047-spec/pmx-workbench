@@ -695,7 +695,7 @@ def create_app() -> FastAPI:
         task = session.get(RunTask, task_id)
         if task is None:
             raise PlatformError(f'任务不存在：{task_id}')
-        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type, 'engine': task.engine_ref, 'dataset': f'{task.dataset_code}@{task.dataset_version}', 'fingerprint': task.fingerprint}}
+        return {'data': {'task_id': task.id, 'status': task.status, 'type': task.task_type, 'engine': task.engine_ref, 'dataset': f'{task.dataset_code}@{task.dataset_version}', 'fingerprint': task.fingerprint, 'failure': task.failure_detail or '', 'result': (task.result_json or {}).get('parameters', {}), 'diagnostics': (task.result_json or {}).get('diagnostics', {})}}
 
     @app.post(f'/api/{API_VERSION}/ana/explore', status_code=201)
     def explore(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
@@ -1224,6 +1224,32 @@ def create_app() -> FastAPI:
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='run.task.read', project_id=project_id, trace_id=p.trace_id)
         return {'data': Scheduler(session).dispatch_order()}
+
+    @app.post(f'/api/{API_VERSION}/run/queue/dispatch')
+    def dispatch_queue(body: dict | None = None, session=Depends(session_dep),
+                       p: Principal=Depends(principal)):
+        '''把排队中的任务真正执行掉（调度 + 执行一步完成）。
+
+        这是「提交运行」与实际计算之间以前缺失的那一环：调度器只改状态，
+        没有执行器结果永远是空的。生产环境应由常驻 worker 调同一套代码，
+        这个接口供界面手动推进与端到端验收使用。
+        '''
+
+        from ..run.executor import TaskExecutor
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='run.task.execute', trace_id=p.trace_id)
+        payload = body or {}
+        limit = max(1, min(int(payload.get('limit', 1)), 20))
+        started = Scheduler(session).dispatch(actor=p.user_id, limit=limit,
+                                              trace_id=p.trace_id)
+        executor = TaskExecutor(session, default_store())
+        done = [executor.execute(task_id, actor=p.user_id) for task_id in started]
+        return {'data': [{'task_id': task.id, 'status': task.status,
+                          'type': task.task_type, 'engine': task.engine_ref,
+                          'failure': task.failure_detail,
+                          'result': task.result_json.get('parameters', {})
+                          if task.result_json else {}} for task in done],
+                'meta': {'started': len(started), 'limit': limit}}
 
     @app.get(f'/api/{API_VERSION}/run/notifications')
     def list_notifications(project_id: str=Query(...), limit: int=Query(default=100),
@@ -2476,7 +2502,7 @@ def create_app() -> FastAPI:
             if row.status == '排队中':
                 queue_rank += 1
                 position = queue_rank
-            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or '', 'attempt': row.attempt or 1, 'retry_of': row.retry_of or '', 'cancel_reason': row.cancel_reason or '', 'started_at': row.started_at.isoformat() if row.started_at else '', 'finished_at': row.finished_at.isoformat() if row.finished_at else '', 'elapsed_seconds': elapsed, 'queue_position': position})
+            data.append({'task_id': row.id, 'task_type': row.task_type, 'engine': f'{row.engine_code}@{row.engine_version}', 'dataset': f'{row.dataset_code}@{row.dataset_version}', 'status': row.status, 'priority': row.priority, 'submitted_by': row.submitted_by, 'created_at': row.created_at.isoformat() if row.created_at else '', 'fingerprint': row.fingerprint or '', 'attempt': row.attempt or 1, 'retry_of': row.retry_of or '', 'cancel_reason': row.cancel_reason or '', 'started_at': row.started_at.isoformat() if row.started_at else '', 'finished_at': row.finished_at.isoformat() if row.finished_at else '', 'elapsed_seconds': elapsed, 'queue_position': position, 'failure': row.failure_detail or '', 'result': (row.result_json or {}).get('parameters', {})})
         return {'data': data, 'meta': {'count': len(data), 'queued': sum(1 for item in data if item['status'] == '排队中'), 'running': sum(1 for item in data if item['status'] == '运行中')}}
 
     @app.post(f'/api/{API_VERSION}/run/tasks/{{task_id}}/cancel')

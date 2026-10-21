@@ -367,7 +367,7 @@ def _seed_queued_run(project_id: str, task_id: str) -> None:
     try:
         with Session(engine) as session:
             session.add(RunTask(id=task_id, project_id=project_id, task_type="NCA",
-                                engine_code="nca", engine_version="1.0.0",
+                                engine_code="NCA", engine_version="1.0.0",
                                 dataset_code="DS-E2E", dataset_version=1, params={},
                                 priority="生产", status="排队中",
                                 fingerprint=f"fp-{task_id}", submitted_by="admin"))
@@ -689,5 +689,36 @@ def test_锁库面板只让当前身份签自己的角色(served_app, browser):
     assert page.locator("#lock-role").count() == 1, "缺少角色选择"
     assert "待签" in body
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "lock-sign.png"), full_page=True)
+    assert not errors, f"控制台出现错误：{errors[:3]}"
+    page.close()
+
+def test_运行页能把排队任务真正执行掉(served_app, browser):
+    """队列执行器接线：点一下「执行队列」，排队中的记录必须有终态与可读原因。
+
+    这里故意不塞数据集：执行器会如实失败并写原因，正好验证
+    「失败也要落库、也要在界面上看得见」，而不是永远停在排队中。
+    """
+    page = browser.new_page(viewport={"width": 1400, "height": 900})
+    errors = _login(page, served_app)
+    _create_project(page, "P-E2E-DISPATCH")
+    selected = page.evaluate(
+        """async () => {
+            const res = await fetch('/api/v1/console/overview');
+            const body = await res.json();
+            return (body.data && body.data.project) || '';
+        }""")
+    assert selected, "概览没有选中项目"
+    _seed_queued_run(selected, "task-e2e-dispatch")
+    page.locator('[data-testid="tree-runs"]').click()
+    page.wait_for_timeout(2000)
+    assert "排队中" in page.inner_text('[data-testid="run-list"]')
+
+    page.locator('[data-testid="run-dispatch"]').click()
+    page.wait_for_timeout(3000)
+    listing = page.inner_text('[data-testid="run-list"]')
+    assert "排队中" not in listing, "执行后仍然是排队中"
+    assert "失败" in listing, "执行结果没有落到界面状态上"
+    assert "失败原因" in listing, "失败没给出可读原因"
+    page.screenshot(path=str(ROOT / "docs" / "前端截图" / "run-dispatch.png"), full_page=True)
     assert not errors, f"控制台出现错误：{errors[:3]}"
     page.close()
