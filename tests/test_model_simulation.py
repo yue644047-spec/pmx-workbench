@@ -15,9 +15,9 @@ import pytest
 
 from pmx.api.app import API_VERSION
 from pmx.engine.model import Dose, ModelSpec, Regimen, simulate
-from pmx.engine.simulation import (Target, compare, metrics, monte_carlo,
+from pmx.engine.simulation import (Target, Window, compare, metrics, monte_carlo,
                                    one_comp_curve, regimens_from_params,
-                                   target_from_params)
+                                   target_from_params, two_comp_curve)
 
 
 def _regimen(doses, t_end=24.0, points=121):
@@ -121,8 +121,9 @@ def test_非法输入被拒绝():
     with pytest.raises(ValueError, match="个体数须在"):
         monte_carlo(spec, regimen, subjects=0, seed=1, omega={},
                     target=Target(metric="auc", minimum=0.0))
-    with pytest.raises(ValueError, match="只支持一室模型"):
-        monte_carlo(ModelSpec(v1=20.0, cl=1.0, compartments=2, v2=20.0, q=1.0),
+    with pytest.raises(ValueError, match="二室口服"):
+        monte_carlo(ModelSpec(v1=20.0, cl=1.0, compartments=2, v2=20.0, q=1.0,
+                              route="oral", ka=1.5),
                     regimen, subjects=10, seed=1, omega={},
                     target=Target(metric="auc", minimum=0.0))
 
@@ -167,3 +168,98 @@ def test_接口能比较多个方案并给达标概率(client):
         assert 0.0 <= simulation["pta"] <= 1.0
         assert simulation["p05"]["auc"] <= simulation["median"]["auc"]
         assert simulation["median"]["auc"] <= simulation["p95"]["auc"]
+
+# ---------------- 二室与时间在窗内比例 ----------------
+
+@pytest.mark.parametrize("route,doses", [
+    ("iv_bolus", (Dose(amount=300.0),)),
+    ("iv_bolus", (Dose(amount=200.0), Dose(amount=200.0, time=12.0))),
+    ("iv_infusion", (Dose(amount=300.0, duration=2.0),
+                     Dose(amount=300.0, time=12.0, duration=2.0))),
+])
+def test_二室解析解与数值模拟一致(route, doses):
+    spec = ModelSpec(v1=20.0, cl=2.0, compartments=2, v2=20.0, q=3.0, route=route)
+    regimen = _regimen(doses, t_end=24.0, points=121)
+    times, conc = two_comp_curve(spec, regimen)
+    numeric = simulate(spec, regimen)
+    assert times == numeric.times
+    for fast, slow in zip(conc, numeric.central):
+        assert fast == pytest.approx(slow, rel=2e-4, abs=1e-7)
+
+
+def test_二室口服没有解析解():
+    spec = ModelSpec(v1=20.0, cl=2.0, compartments=2, v2=20.0, q=3.0,
+                     route="oral", ka=1.5)
+    with pytest.raises(ValueError, match="二室口服"):
+        two_comp_curve(spec, _regimen((Dose(amount=200.0),)))
+
+
+def test_二室也能做方案比较与蒙特卡洛():
+    spec = ModelSpec(v1=20.0, cl=2.0, compartments=2, v2=20.0, q=3.0)
+    rows = compare(spec, [("A", _regimen((Dose(amount=300.0),), t_end=24.0, points=25)),
+                          ("B", _regimen((Dose(amount=150.0),), t_end=24.0, points=25))])
+    assert rows[0]["auc"] > rows[1]["auc"]
+    result = monte_carlo(spec, _regimen((Dose(amount=300.0),), t_end=24.0, points=25),
+                         subjects=30, seed=4, omega={"cl": 0.2},
+                         target=Target(metric="auc", minimum=0.0))
+    assert result["median"]["auc"] > 0
+    assert result["pta"] == 1.0
+
+
+def test_时间在窗内比例覆盖全窗与窗外():
+    spec = ModelSpec(v1=35.0, cl=2.8)
+    regimen = _regimen((Dose(amount=300.0),))
+    assert metrics(spec, regimen, Window(0.0, 1e9))["t_in_range"] == 1.0
+    assert metrics(spec, regimen, Window(100.0, 200.0))["t_in_range"] == 0.0
+
+
+def test_时间在窗内比例介于零到一():
+    spec = ModelSpec(v1=35.0, cl=2.8)
+    regimen = _regimen((Dose(amount=300.0),))
+    share = metrics(spec, regimen, Window(1.0, 5.0))["t_in_range"]
+    assert 0.0 < share < 1.0
+
+
+def test_时间比例的达标概率需要浓度窗():
+    spec = ModelSpec(v1=35.0, cl=2.8)
+    regimen = _regimen((Dose(amount=300.0),))
+    with pytest.raises(ValueError, match="必须给出浓度窗"):
+        monte_carlo(spec, regimen, subjects=10, seed=1, omega={},
+                    target=Target(metric="t_in_range", minimum=0.5))
+    with pytest.raises(ValueError, match="浓度窗上限必须大于下限"):
+        Window(5.0, 1.0).validate()
+
+    result = monte_carlo(spec, regimen, subjects=40, seed=2, omega={"cl": 0.3},
+                         target=Target(metric="t_in_range", minimum=0.3),
+                         window=Window(1.0, 10.0))
+    assert "t_in_range" in result["median"]
+    assert 0.0 <= result["pta"] <= 1.0
+    assert result["window"] == {"min": 1.0, "max": 10.0}
+
+
+def test_接口支持二室与时间比例(client):
+    payload = {
+        "task_id": "model-two-comp", "task_type": "模型模拟",
+        "engine_ref": "model@1.0.0", "dataset_ref": "DS-X@1",
+        "params": {
+            "model": {"v1": 20.0, "cl": 2.0, "compartments": 2, "v2": 20.0, "q": 3.0},
+            "regimens": [
+                {"name": "A", "doses": [{"amount": 300.0}], "t_end": 24.0, "points": 25},
+                {"name": "B", "doses": [{"amount": 150.0}], "t_end": 24.0, "points": 25},
+            ],
+            "simulation": {"subjects": 20, "seed": 5, "omega": {"cl": 0.2},
+                           "window": {"min": 1.0, "max": 10.0},
+                           "target": {"metric": "t_in_range", "min": 0.3}},
+        },
+    }
+    response = client.post(f"{f'/api/{API_VERSION}'}/engine/tasks",
+                           headers={"X-User-Id": "admin"}, json=payload)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]["parameters"]
+    assert data, response.text
+    assert data["model"]["compartments"] == 2
+    assert data["window"] == {"min": 1.0, "max": 10.0}
+    for row in data["regimens"]:
+        assert 0.0 <= row["t_in_range"] <= 1.0
+        assert 0.0 <= row["simulation"]["pta"] <= 1.0
+        assert "t_in_range" in row["simulation"]["median"]

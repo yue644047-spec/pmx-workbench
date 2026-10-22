@@ -751,11 +751,14 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     page.locator('[data-testid="tree-simulate"]').click()
     page.wait_for_timeout(1500)
     assert page.locator('[data-testid="sim-empty"]').count() == 1, "初始空态没出现"
+    page.fill("#sim-win-low", "1")
+    page.fill("#sim-win-high", "10")
 
     page.locator('[data-testid="sim-run"]').click()
     page.wait_for_selector('[data-testid="sim-table"]', timeout=30000)
     rows = page.locator('[data-testid="sim-table"] tbody tr')
     assert rows.count() == 2, "两个方案没有并列展示"
+    assert "窗内时间" in page.inner_text('[data-testid="sim-table"]'), "浓度窗内时间列没出现"
     assert page.locator('[data-testid="sim-chart"]').count() == 1, "曲线没画出来"
     assert page.locator('[data-testid="sim-task"]').count() == 1, "执行后没显示运行号"
     assert "运行 task-" in page.inner_text('[data-testid="sim-task"]')

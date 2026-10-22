@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+﻿import React, { useState } from "react";
 import { Button, InlineNotification, Select, SelectItem, TextInput } from "@carbon/react";
 import { authHeaders } from "./api.js";
 
@@ -50,6 +50,8 @@ export default function SimulationView({ projectId }) {
   const [metric, setMetric] = useState("auc");
   const [low, setLow] = useState("100");
   const [high, setHigh] = useState("400");
+  const [winLow, setWinLow] = useState("");
+  const [winHigh, setWinHigh] = useState("");
   const [rows, setRows] = useState(null);
   const [meta, setMeta] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -96,6 +98,9 @@ export default function SimulationView({ projectId }) {
             seed: 42,
             omega: { cl: 0.3, v1: 0.2 },
             target,
+            ...(winLow !== "" && winHigh !== ""
+              ? { window: { min: numberOr(winLow, 0), max: numberOr(winHigh, 1) } }
+              : {}),
           },
         },
       };
@@ -165,6 +170,10 @@ export default function SimulationView({ projectId }) {
                    onChange={(event) => setLow(event.target.value)} />
         <TextInput id="sim-high" labelText="目标上限" value={high}
                    onChange={(event) => setHigh(event.target.value)} />
+        <TextInput id="sim-win-low" labelText="浓度窗下限（可留空）" value={winLow}
+                   onChange={(event) => setWinLow(event.target.value)} />
+        <TextInput id="sim-win-high" labelText="浓度窗上限（可留空）" value={winHigh}
+                   onChange={(event) => setWinHigh(event.target.value)} />
       </div>
 
       <div className="pmx-actions">
@@ -207,7 +216,9 @@ export default function SimulationView({ projectId }) {
             <table className="pmx-table" data-testid="sim-table">
               <thead>
                 <tr><th>方案</th><th>给药次数</th><th>Cmax</th><th>AUC</th>
-                    <th>谷浓度</th><th>达标概率</th></tr>
+                    <th>谷浓度</th>
+                    {rows[0]?.t_in_range !== undefined && <th>窗内时间</th>}
+                    <th>达标概率</th></tr>
               </thead>
               <tbody>
                 {rows.map((row, index) => (
@@ -225,6 +236,9 @@ export default function SimulationView({ projectId }) {
                       </div>
                     </td>
                     <td className="pmx-mono">{row.trough.toFixed(3)}</td>
+                    {row.t_in_range !== undefined && (
+                      <td className="pmx-mono">{(row.t_in_range * 100).toFixed(1)}%</td>
+                    )}
                     <td data-testid="sim-pta"><Pta value={row.simulation.pta} /></td>
                   </tr>
                 ))}
@@ -260,7 +274,7 @@ export default function SimulationView({ projectId }) {
 
           <p className="pmx-muted">
             模型：一室（参数取上方输入，不另做拟合）；变异：CL 30%、V 20%（对数正态）；
-            引擎 {meta?.engine}。达标概率是个体指标落在目标区间内的比例，不是时间占比。
+            引擎 {meta?.engine}。达标概率是个体指标落在目标区间内的比例；「窗内时间」是浓度落在浓度窗内的时间占比（1000 点密采样近似）。
           </p>
         </>
       )}
