@@ -41,8 +41,11 @@ function Pta({ value }) {
 
 export default function SimulationView({ projectId }) {
   const [task, setTask] = useState(null);
+  const [compartments, setCompartments] = useState("1");
   const [cl, setCl] = useState("2.8");
   const [v1, setV1] = useState("35");
+  const [v2, setV2] = useState("20");
+  const [q, setQ] = useState("3");
   const [doseA, setDoseA] = useState("300");
   const [intervalA, setIntervalA] = useState("12");
   const [doseB, setDoseB] = useState("300");
@@ -88,7 +91,13 @@ export default function SimulationView({ projectId }) {
         engine_code: "MODEL",
         priority: "生产",
         params: {
-          model: { v1: numberOr(v1, 35), cl: numberOr(cl, 2.8) },
+          model: {
+            v1: numberOr(v1, 35),
+            cl: numberOr(cl, 2.8),
+            ...(compartments === "2"
+              ? { compartments: 2, v2: numberOr(v2, 20), q: numberOr(q, 3) }
+              : {}),
+          },
           regimens: [
             buildRegimen(`${doseA} mg 每 ${intervalA} h`, numberOr(doseA, 300), Math.max(1, numberOr(intervalA, 12))),
             buildRegimen(`${doseB} mg 每 ${intervalB} h`, numberOr(doseB, 300), Math.max(1, numberOr(intervalB, 24))),
@@ -142,7 +151,9 @@ export default function SimulationView({ projectId }) {
     <section className="pmx-section" data-testid="sim-view">
       <div className="pmx-section__head">
         <h2>剂量方案模拟</h2>
-        <span className="pmx-muted">一室模型 · 个体间变异对数正态 · 200 个个体</span>
+        <span className="pmx-muted">
+          {compartments === "2" ? "二室模型（仅静脉）" : "一室模型"} · 个体间变异对数正态 · 200 个个体
+        </span>
       </div>
       <p className="pmx-muted">
         比较两个给药方案的暴露，并估计有多大比例的人落在目标区间内。
@@ -150,10 +161,24 @@ export default function SimulationView({ projectId }) {
       </p>
 
       <div className="pmx-sim__form">
+        <Select id="sim-compartments" labelText="房室模型" value={compartments}
+                onChange={(event) => setCompartments(event.target.value)}
+                data-testid="sim-compartments">
+          <SelectItem value="1" text="一室（静脉/口服）" />
+          <SelectItem value="2" text="二室（仅静脉推注/输注）" />
+        </Select>
         <TextInput id="sim-cl" labelText="清除率 CL（L/h）" value={cl}
                    onChange={(event) => setCl(event.target.value)} />
-        <TextInput id="sim-v1" labelText="分布容积 V（L）" value={v1}
+        <TextInput id="sim-v1" labelText="中央室容积 V1（L）" value={v1}
                    onChange={(event) => setV1(event.target.value)} />
+        {compartments === "2" && (
+          <>
+            <TextInput id="sim-v2" labelText="周边室容积 V2（L）" value={v2}
+                       onChange={(event) => setV2(event.target.value)} />
+            <TextInput id="sim-q" labelText="室间清除率 Q（L/h）" value={q}
+                       onChange={(event) => setQ(event.target.value)} />
+          </>
+        )}
         <TextInput id="sim-dose-a" labelText="方案 A 剂量（mg）" value={doseA}
                    onChange={(event) => setDoseA(event.target.value)} />
         <TextInput id="sim-interval-a" labelText="方案 A 间隔（h）" value={intervalA}
@@ -273,7 +298,7 @@ export default function SimulationView({ projectId }) {
           </svg>
 
           <p className="pmx-muted">
-            模型：一室（参数取上方输入，不另做拟合）；变异：CL 30%、V 20%（对数正态）；
+            模型：{compartments === "2" ? "二室" : "一室"}（参数取上方输入，不另做拟合）；变异：CL 30%、V 20%（对数正态）；
             引擎 {meta?.engine}。达标概率是个体指标落在目标区间内的比例；「窗内时间」是浓度落在浓度窗内的时间占比（1000 点密采样近似）。
           </p>
         </>

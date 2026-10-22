@@ -753,6 +753,8 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     assert page.locator('[data-testid="sim-empty"]').count() == 1, "初始空态没出现"
     page.fill("#sim-win-low", "1")
     page.fill("#sim-win-high", "10")
+    page.select_option("#sim-compartments", "2")
+    assert "二室模型" in page.inner_text("body"), "切换到二室后标题没变"
 
     page.locator('[data-testid="sim-run"]').click()
     page.wait_for_selector('[data-testid="sim-table"]', timeout=30000)
