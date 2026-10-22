@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Button, InlineLoading, InlineNotification, Tag, TextArea, TextInput } from "@carbon/react";
+import { Button, InlineLoading, InlineNotification, Select, SelectItem, Tag, TextArea, TextInput } from "@carbon/react";
 import { friendlyDetail } from "./messages.js";
 import { authHeaders } from "./api.js";
 
@@ -418,8 +418,9 @@ export default function RunView({ projectId }) {
 function RunReview({ projectId, run }) {
   const [review, setReview] = useState(null);
   const [planCount, setPlanCount] = useState("");
-  const [reviewer, setReviewer] = useState("u-dm");
-  const [approver, setApprover] = useState("u-qa");
+  const [reviewer, setReviewer] = useState("");
+  const [approver, setApprover] = useState("");
+  const [signers, setSigners] = useState([]);
   const [report, setReport] = useState("");
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -435,10 +436,28 @@ function RunReview({ projectId, run }) {
       .catch((err) => setNotice({ kind: "error", text: err.message }));
   }, [run]);
 
+  // 签署人从「有放行权限的真实用户」里选，排除本次评审的编制人；
+  // 自由文本没法保证签署人身份，那在这里被堵死。
+  useEffect(() => {
+    if (!run || review?.state !== "待复核") return;
+    fetch(`/api/v1/ana/eligible-signers?run_id=${encodeURIComponent(run.task_id)}`,
+          { headers: authHeaders() })
+      .then(read_json)
+      .then((body) => {
+        const people = (body.data || []).filter((item) => item.user_id !== review.author);
+        setSigners(people);
+        setReviewer((prev) => prev || people[0]?.user_id || "");
+        setApprover((prev) => prev || people[1]?.user_id || people[0]?.user_id || "");
+      })
+      .catch((err) => setNotice({ kind: "error", text: err.message }));
+  }, [run, review?.state, review?.author]);
+
   useEffect(() => {
     setReport("");
     setNotice(null);
     setPlanCount(count ? String(count) : "");
+    setReviewer("");
+    setApprover("");
     load();
   }, [load, count]);
 
@@ -555,11 +574,24 @@ function RunReview({ projectId, run }) {
 
           {review.state === "待复核" && (
             <div className="pmx-inline">
-              <TextInput id="review-reviewer" labelText="复核人" value={reviewer}
-                         onChange={(event) => setReviewer(event.target.value)} />
-              <TextInput id="review-approver" labelText="批准人" value={approver}
-                         onChange={(event) => setApprover(event.target.value)} />
-              <Button size="sm" disabled={busy} data-testid="review-release" onClick={release}>
+              <Select id="review-reviewer" labelText="复核人" value={reviewer}
+                      onChange={(event) => setReviewer(event.target.value)}
+                      data-testid="review-reviewer">
+                {signers.map((item) => (
+                  <SelectItem key={item.user_id} value={item.user_id}
+                              text={`${item.display_name}（${item.user_id}）`} />
+                ))}
+              </Select>
+              <Select id="review-approver" labelText="批准人" value={approver}
+                      onChange={(event) => setApprover(event.target.value)}
+                      data-testid="review-approver">
+                {signers.map((item) => (
+                  <SelectItem key={item.user_id} value={item.user_id}
+                              text={`${item.display_name}（${item.user_id}）`} />
+                ))}
+              </Select>
+              <Button size="sm" disabled={busy || !reviewer || !approver}
+                      data-testid="review-release" onClick={release}>
                 四眼签署放行
               </Button>
             </div>

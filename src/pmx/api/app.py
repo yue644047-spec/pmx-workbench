@@ -738,7 +738,32 @@ def create_app() -> FastAPI:
 
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='ana.review.release', trace_id=p.trace_id)
-        row = ReviewService(session).release(review_id=review_id, reviewer=body['reviewer'], approver=body['approver'], trace_id=p.trace_id)
+
+        # 签署人必须是真人且对本项目有放行权限：自由文本签名字等于没有签署人。
+        from ..gov.models import User
+        from ..run.models import RunTask
+
+        service = ReviewService(session)
+        review = service.get(review_id)
+        run = session.get(RunTask, review.run_id)
+        if run is None:
+            raise BusinessRule(f'评审关联的运行不存在：{review.run_id}，无法校验签署人')
+        for stage, user_id in (('复核人', body['reviewer']), ('批准人', body['approver'])):
+            user = session.get(User, user_id)
+            if user is None or not user.active:
+                gov.audit.record_standalone(actor_id=user_id, action='deny',
+                                            object_type='analysis_review', object_id=review_id,
+                                            outcome='deny', reason=f'{stage}不存在或已停用',
+                                            trace_id=p.trace_id)
+                raise BusinessRule(f'{stage} {user_id} 不存在或已停用，不能签署放行')
+            if not gov.is_allowed(user_id=user_id, capability='ana.review.release',
+                                  project_id=run.project_id):
+                gov.audit.record_standalone(actor_id=user_id, action='deny',
+                                            object_type='analysis_review', object_id=review_id,
+                                            outcome='deny', reason=f'{stage}缺少 QG5 放行权限',
+                                            trace_id=p.trace_id)
+                raise BusinessRule(f'{stage} {user_id} 没有 QG5 放行权限（需要审阅人或系统管理员）')
+        row = service.release(review_id=review_id, reviewer=body['reviewer'], approver=body['approver'], trace_id=p.trace_id)
         return {'data': {'review_id': row.id, 'state': row.state}}
 
     @app.post(f'/api/{API_VERSION}/ana/plans', status_code=201)
@@ -803,8 +828,31 @@ def create_app() -> FastAPI:
                          'plan_id': row.plan_id,
                          'plan_items': dict(plan.items) if plan else {},
                          'mismatches': row.mismatches or [],
-                         'reviewer': row.reviewer, 'approver': row.approver},
+                         'reviewer': row.reviewer, 'approver': row.approver,
+                         'author': row.author},
                 'meta': {'run_id': run_id, 'count': len(rows)}}
+
+    @app.get(f'/api/{API_VERSION}/ana/eligible-signers')
+    def eligible_signers(run_id: str=Query(...), session=Depends(session_dep),
+                         p: Principal=Depends(principal)):
+        '''本次运行可用的 QG5 签署人：只列真实存在、且对该项目有放行权限的人。'''
+
+        from sqlalchemy import select as sa_select
+
+        from ..gov.models import User
+        from ..run.models import RunTask
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.review.read', trace_id=p.trace_id)
+        run = session.get(RunTask, run_id)
+        if run is None:
+            raise PlatformError(f'运行不存在：{run_id}')
+        users = session.execute(sa_select(User).where(User.active.is_(True))
+                                .order_by(User.id)).scalars()
+        eligible = [{'user_id': user.id, 'display_name': user.display_name or user.id}
+                    for user in users
+                    if gov.is_allowed(user_id=user.id, capability='ana.review.release',
+                                      project_id=run.project_id)]
+        return {'data': eligible, 'meta': {'run_id': run_id, 'count': len(eligible)}}
 
     @app.post(f'/api/{API_VERSION}/rep/reports/from-run', status_code=201)
     def report_from_run(body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):

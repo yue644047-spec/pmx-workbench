@@ -355,6 +355,26 @@ def test_项目成员与配额页能看成员与配额(served_app, browser):
     page.close()
 
 
+def _seed_reviewers(url: str) -> None:
+    """建两个有 QG5 放行权限的真实用户（审阅人）：签署人不能再是自由文本。"""
+    import json as json_module
+    import urllib.error
+    import urllib.request
+
+    def post(path: str, body: dict) -> None:
+        request = urllib.request.Request(
+            url + path, data=json_module.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "X-User-Id": "admin"})
+        try:
+            urllib.request.urlopen(request, timeout=15).read()
+        except urllib.error.HTTPError as exc:      # 已存在/已授权都不算失败
+            if exc.code not in (201, 409): raise
+
+    for user_id in ("u-reviewer", "u-approver"):
+        post("/api/v1/gov/users", {"user_id": user_id, "display_name": user_id})
+        post(f"/api/v1/gov/users/{user_id}/roles", {"role": "审阅人", "scope": "global"})
+
+
 def _seed_queued_run(project_id: str, task_id: str) -> None:
     """往服务那个临时库里塞一条排队中的运行（取消/重跑需要有东西可点）。"""
     from sqlalchemy import create_engine
@@ -749,6 +769,7 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     page.screenshot(path=str(ROOT / "docs" / "前端截图" / "simulation.png"), full_page=True)
 
     # 走完整条合规链：分析计划 → 开评审 → 提交结果 → 四眼放行 → 起草报告
+    _seed_reviewers(served_app)
     page.locator('[data-testid="tree-runs"]').click()
     page.wait_for_timeout(2500)
     page.wait_for_selector('[data-testid="review-panel"]', timeout=20000)
@@ -756,6 +777,7 @@ def test_剂量方案模拟能比较两个方案并给达标概率(served_app, b
     page.wait_for_selector('[data-testid="review-submit"]', timeout=20000)
     page.locator('[data-testid="review-submit"]').click()
     page.wait_for_selector('[data-testid="review-release"]', timeout=20000)
+    page.wait_for_timeout(2500)                 # 等签署人下拉加载完，按钮才可用
     page.locator('[data-testid="review-release"]').click()
     page.wait_for_timeout(2500)
     assert "已放行" in page.inner_text('[data-testid="review-panel"]'), "四眼放行没有生效"
