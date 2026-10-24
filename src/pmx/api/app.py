@@ -1920,6 +1920,46 @@ def create_app() -> FastAPI:
                               'coverage': item.coverage} for item in check.bins],
                     'notes': check.notes}}}
 
+    @app.post(f'/api/{API_VERSION}/ana/nlme/covariates')
+    def nlme_covariates(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''协变量筛查：一次只加一个，按 OFV 降幅排序，给幂次与 p 值。
+
+        为什么单开端点：筛查要跑多次拟合，和区间/预测检查不是一回事；
+        放在诊断里会把「只想看残差」的调用拖慢，也不方便只筛一部分候选。
+        '''
+
+        from ..ana.nlme import NlmeMultiConfig
+        from ..ana.nlme_covariates import screen_covariates
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        subjects = body.get('subjects', [])
+        try:
+            config = NlmeMultiConfig(**body.get('config', {}))
+        except TypeError as exc:
+            raise PlatformError(f'拟合配置字段不合法：{exc}') from exc
+        names = body.get('covariates')
+        if names is not None and not isinstance(names, list):
+            raise BusinessRule('covariates 必须是协变量名数组')
+        try:
+            result = screen_covariates(
+                subjects, config, names=names,
+                laplace=bool(body.get('laplace', False)),
+                allow_experimental_foce=bool(body.get('allow_experimental_foce', False)))
+        except PermissionError as exc:
+            raise BusinessRule(str(exc)) from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {
+            'base_ofv': result.base_ofv, 'n_subjects': result.n_subjects,
+            'alpha': result.alpha,
+            'candidates': [{'name': item.name, 'exponent': item.exponent,
+                            'delta_ofv': item.delta_ofv, 'p_value': item.p_value,
+                            'significant': item.significant,
+                            'significant_bonferroni': item.significant_bonferroni,
+                            'direction': item.direction} for item in result.candidates],
+            'skipped': result.skipped, 'notes': result.notes}}
+
     @app.get(f'/api/{API_VERSION}/gov/quality/overview')
     def quality_overview(project_id: str=Query(...), session=Depends(session_dep),
                          p: Principal=Depends(principal)):

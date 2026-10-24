@@ -301,19 +301,28 @@ def _param_values(free: Sequence[str], theta: Sequence[float],
 
 def _build_ofv(prepared: Sequence[dict[str, Any]], config: "NlmeMultiConfig",
                free: Sequence[str], *, laplace: bool,
-               on_failure: str = "penalty"):
+               on_failure: str = "penalty",
+               cl_factors: Sequence[float] | None = None):
     """外层目标函数：对数尺度参数 → 全体受试者个体目标之和。
 
     on_failure="penalty" 用于搜索（不收敛就罚出，别让搜索卡在一个失败点）；
     on_failure="raise" 用于求二阶导（罚函数值 1e9 会把曲率算成假的）。
+
+    `cl_factors` 是每个受试者的清除率倍率（协变量效应就落在这里），
+    不传就是所有人相同。内核只认识一个群体 CL，倍率在调它之前乘进去。
     """
+    factors = list(cl_factors) if cl_factors is not None else [1.0] * len(prepared)
+    if len(factors) != len(prepared):
+        raise ValueError("清除率倍率个数与受试者个数不一致")
+
     def ofv(theta: Sequence[float]) -> float:
         values = _param_values(free, theta, config)
         total = 0.0
-        for subject in prepared:
+        for index, subject in enumerate(prepared):
             result = _kernel.nlme_estimate_ebe(
                 subject["times"], subject["obs"], subject["dose"], subject["route"],
-                values["CL"], values["V"], ka=values["Ka"], tlag=config.tlag,
+                values["CL"] * factors[index], values["V"], ka=values["Ka"],
+                tlag=config.tlag,
                 sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
                 omega_cl=config.omega_cl, laplace=laplace)
             if not result["converged"]:
