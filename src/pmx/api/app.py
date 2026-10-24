@@ -1835,6 +1835,7 @@ def create_app() -> FastAPI:
                                             clamp_bootstrap_replicates, clamp_vpc_simulations,
                                             vpc)
         from ..ana.nlme_standard_errors import standard_errors
+        from ..ana.nlme_residuals import cwres as compute_cwres
 
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
@@ -1868,10 +1869,30 @@ def create_app() -> FastAPI:
                         'step': errors.step, 'notes': errors.notes}
         except (ValueError, PermissionError) as exc:
             se_block = {'available': False, 'se': {}, 'rse': {}, 'notes': [str(exc)]}
+
+        # 残差同样单独兜：它回答「哪几个点不对」，失败不该让区间也拿不到
+        try:
+            residual = compute_cwres(subjects, config, fit=fit, laplace=bool(body.get('laplace', False)),
+                                     allow_experimental_foce=bool(body.get('allow_experimental_foce', False)))
+            points = residual.points[:2000]
+            residual_block = {'available': True, 'mean': residual.cwres_mean,
+                              'sd': residual.cwres_sd, 'n_obs': residual.n_obs,
+                              'n_subjects': residual.n_subjects,
+                              'n_outliers': residual.n_outliers,
+                              'truncated': len(residual.points) > len(points),
+                              'points': [{'subject': item.subject, 'time': item.time,
+                                          'obs': item.obs, 'pred': item.pred_individual,
+                                          'pred_population': item.pred_population,
+                                          'cwres': item.cwres, 'iwres': item.iwres}
+                                         for item in points],
+                              'notes': residual.notes}
+        except (ValueError, PermissionError) as exc:
+            residual_block = {'available': False, 'points': [], 'notes': [str(exc)]}
         return {'data': {
             'fit': {'cl': fit.cl, 'v': fit.v, 'ka': fit.ka, 'ofv': fit.ofv,
                     'converged': fit.converged, 'estimated': list(fit.estimated)},
             'standard_errors': se_block,
+            'residuals': residual_block,
             'bootstrap': {'estimates': interval.estimates,
                           'ci': {name: list(bounds) for name, bounds in interval.ci.items()},
                           'replicates': interval.replicates, 'n_success': interval.n_success,

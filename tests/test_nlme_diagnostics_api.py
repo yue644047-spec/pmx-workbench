@@ -54,6 +54,13 @@ def test_诊断接口返回区间与VPC(client):
     assert errors["se"]["CL"] > 0
     assert 0.0 < errors["rse"]["CL"] < 100.0
     assert set(errors["se"]) == {"CL", "V", "Ka"}
+    # 残差逐点返回：界面要能画「残差 vs 时间 / vs 预测」，只给汇总数字画不出来
+    residuals = data["residuals"]
+    assert residuals["available"] is True, residuals.get("notes")
+    assert residuals["n_obs"] == 8 * len(TIMES)
+    assert len(residuals["points"]) == residuals["n_obs"]
+    assert set(residuals["points"][0]) >= {"time", "obs", "pred", "cwres"}
+    assert abs(residuals["mean"]) < 0.5
 
 
 def test_诊断次数被上限截断():
