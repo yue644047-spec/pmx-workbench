@@ -16,6 +16,8 @@ dependencies = [
 dev = [
     "pytest>=8",
     "httpx>=0.27",
+    # 单条用例硬超时：界面冒烟偶发卡住时失败并打印堆栈，而不是把整次门禁拖住
+    "pytest-timeout>=2.3",
 ]
 # OCR 走 PaddleOCR（Apache-2.0，本地推理、数据不出站）；体积大，故为可选组
 ocr = [
@@ -39,3 +41,10 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
 filterwarnings = ["ignore::DeprecationWarning"]
+# Windows 上只能用 thread 方式（没有 SIGALRM）。超时不是"慢"，是卡住：
+# 进程被结束并打印全部线程堆栈，门禁立刻失败，不会十几分钟没有输出。
+timeout = 120
+timeout_method = "thread"
+markers = [
+    "e2e: 真起服务、真开浏览器的界面冒烟（需要已构建的 apps/console/dist 与 Chromium）",
+]

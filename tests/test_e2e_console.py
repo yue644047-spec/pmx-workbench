@@ -32,6 +32,10 @@ E2E_DATABASE: Path | None = None
 # CI 上不允许静默跳过：缺浏览器/缺构建就是门禁失败，而不是"这条先不算"
 REQUIRE = os.getenv("PMX_REQUIRE_E2E") == "1"
 
+# 打标记：需要浏览器，可以单独跑（pytest -m e2e）；默认仍随全量门禁跑，
+# 由 pyproject 里的单条超时兜住偶发卡住（2026-10-25）。
+pytestmark = pytest.mark.e2e
+
 
 def _unavailable(reason: str):
     """缺条件时的处理：本机跳过，CI 直接失败。"""
