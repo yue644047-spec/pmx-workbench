@@ -1795,6 +1795,22 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         data = {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes,
                 'cl_se': result.cl_se, 'cl_rse': result.cl_rse}
+        # 残差逐点给：这一屏要能画「残差 vs 时间 / vs 预测」，只给汇总数字画不出来
+        try:
+            from ..ana.nlme_residuals import cwres_for_cl_fit
+            residual = cwres_for_cl_fit(body.get('subjects', []), config, result,
+                                        laplace=bool(body.get('laplace', False)))
+            data['residuals'] = {
+                'available': True, 'mean': residual.cwres_mean, 'sd': residual.cwres_sd,
+                'n_obs': residual.n_obs, 'n_subjects': residual.n_subjects,
+                'n_outliers': residual.n_outliers,
+                'points': [{'time': item.time, 'obs': item.obs,
+                            'pred': item.pred_individual,
+                            'pred_population': item.pred_population,
+                            'cwres': item.cwres} for item in residual.points[:2000]],
+                'notes': residual.notes}
+        except (ValueError, PermissionError) as exc:
+            data['residuals'] = {'available': False, 'points': [], 'notes': [str(exc)]}
         if model_ref:
             from ..mod.fits import FitResultService
             subjects = body.get('subjects', [])

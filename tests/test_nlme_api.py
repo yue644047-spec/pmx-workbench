@@ -43,6 +43,21 @@ def test_默认FO拟合成功并返回恢复性研究说明(client):
     assert any("FO 偏差" in note for note in data["notes"])
 
 
+def test_拟合结果同时给出标准误与逐点残差(client):
+    """界面要一次拿到「点估计 ± 标准误」和残差图需要的逐点数据。"""
+    response = client.post(f"{BASE}/ana/nlme/fit", headers={"X-User-Id": "admin"},
+                           json=payload())
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["cl_se"] > 0
+    assert 0.0 < data["cl_rse"] < 100.0
+    residuals = data["residuals"]
+    assert residuals["available"] is True, residuals.get("notes")
+    assert residuals["n_obs"] == len(subjects()) * len(TIMES)
+    assert len(residuals["points"]) == residuals["n_obs"]
+    assert set(residuals["points"][0]) == {"time", "obs", "pred", "pred_population", "cwres"}
+
+
 def test_FOCE未经允许被业务拒绝(client):
     response = client.post(f"{BASE}/ana/nlme/fit", headers={"X-User-Id": "admin"},
                            json=payload(laplace=True))

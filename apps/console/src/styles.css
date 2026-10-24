@@ -985,6 +985,46 @@
 }
 
 
+/* 残差图：两张并排，窄屏自动堆叠。与运行页的散点图同一套边框与留白。 */
+.pmx-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1rem;
+  margin: 0.75rem 0;
+}
+
+.pmx-chart {
+  margin: 0;
+}
+
+.pmx-chart figcaption {
+  font-size: 12px;
+  color: var(--cds-text-secondary, #525252);
+  margin-bottom: 0.25rem;
+}
+
+.pmx-chart svg {
+  display: block;
+  background: var(--cds-field, #ffffff);
+  border: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+/* 残差块挂在「拟合结果」下面，层级要比区块标题低一档，否则读起来像同级 */
+.pmx-residuals {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--cds-border-subtle, #e0e0e0);
+}
+
+.pmx-residuals h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+
+
+
 .pmx-next__list {
   list-style: none;
   margin: 0.5rem 0 0;

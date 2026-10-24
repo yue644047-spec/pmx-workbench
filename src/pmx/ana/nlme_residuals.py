@@ -28,8 +28,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from .nlme import (KERNEL_ACTIVE, KERNEL_NOTE, KernelUnavailable, NlmeMultiConfig,
-                   NlmeMultiFit, _kernel, _prepare_subjects, fit_clvka)
+from .nlme import (KERNEL_ACTIVE, KERNEL_NOTE, KernelUnavailable, NlmeConfig,
+                   NlmeFit, NlmeMultiConfig, NlmeMultiFit, _kernel,
+                   _prepare_subjects, fit_clvka)
 
 
 @dataclass
@@ -55,8 +56,8 @@ class ResidualResult:
 
 
 def _predict(config: NlmeMultiConfig, values: dict[str, float], dose: float,
-             route: str, times: Sequence[float]) -> list[float]:
-    return _kernel.pk_predict(route, values["CL"], values["V"], ka=values["Ka"],
+             route: str, times: Sequence[float], f: float = 1.0) -> list[float]:
+    return _kernel.pk_predict(route, values["CL"], values["V"], ka=values["Ka"], f=f,
                               tlag=config.tlag, dose=dose, times=list(times))
 
 
@@ -67,8 +68,8 @@ def _observation_variance(pred: float, config: NlmeMultiConfig) -> float:
 
 def cwres(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
           fit: NlmeMultiFit | None = None, laplace: bool = False,
-          allow_experimental_foce: bool = False) -> ResidualResult:
-    """逐点计算 PRED / IPRED / CWRES。"""
+          allow_experimental_foce: bool = False, f: float = 1.0) -> ResidualResult:
+    """逐点计算 PRED / IPRED / CWRES。`f` 是生物利用度，与 `NlmeConfig.f` 对应。"""
     if not KERNEL_ACTIVE:
         raise KernelUnavailable(KERNEL_NOTE)
     config.validate()
@@ -97,16 +98,16 @@ def cwres(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
 
         eta = float(estimate["eta"])
         population = _predict(config, base, subject["dose"], subject["route"],
-                              subject["times"])
+                              subject["times"], f)
         individual = _predict(config, {**base, "CL": base["CL"] * math.exp(eta)},
-                              subject["dose"], subject["route"], subject["times"])
+                              subject["dose"], subject["route"], subject["times"], f)
 
         # G = ∂f/∂η：对数正态下 eta 就是 log(CL_i/CL)，中心差分步长取 1e-4 足够
         step = 1e-4 * max(1.0, abs(eta))
         plus = _predict(config, {**base, "CL": base["CL"] * math.exp(eta + step)},
-                        subject["dose"], subject["route"], subject["times"])
+                        subject["dose"], subject["route"], subject["times"], f)
         minus = _predict(config, {**base, "CL": base["CL"] * math.exp(eta - step)},
-                         subject["dose"], subject["route"], subject["times"])
+                         subject["dose"], subject["route"], subject["times"], f)
         gradient = [(a - b) / (2.0 * step) for a, b in zip(plus, minus)]
 
         variances = [_observation_variance(value, config) for value in individual]
@@ -145,3 +146,21 @@ def cwres(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
     return ResidualResult(points=points, cwres_mean=mean,
                           cwres_sd=math.sqrt(variance), n_obs=len(points),
                           n_subjects=len(prepared), n_outliers=outliers, notes=notes)
+
+def cwres_for_cl_fit(subjects: Sequence[dict[str, Any]], config: NlmeConfig,
+                     fit: NlmeFit, *, laplace: bool = False) -> ResidualResult:
+    """单参数路径（`fit_cl`）的残差：把配置适配成多参数形态，复用同一套算法。
+
+    为什么单开一个入口：界面上那一屏走的是只估 CL 的接口，如果只为看残差
+    再调一次多参数诊断，会多跑一遍拟合，还会给出与屏上不一致的 CL。
+    """
+    multi = NlmeMultiConfig(dose=config.dose, route=config.route,
+                            sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+                            omega_cl=config.omega_cl, tlag=config.tlag,
+                            estimate_v=False, estimate_ka=False,
+                            init_cl=fit.cl, init_v=config.v, init_ka=config.ka)
+    base = NlmeMultiFit(cl=fit.cl, v=config.v, ka=config.ka, ofv=fit.ofv,
+                        iterations=fit.iterations, converged=fit.converged,
+                        all_inner_converged=fit.all_inner_converged,
+                        subjects=fit.subjects, estimated=("CL",))
+    return cwres(subjects, multi, fit=base, laplace=laplace, f=config.f)

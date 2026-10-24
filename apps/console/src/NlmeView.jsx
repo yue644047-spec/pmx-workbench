@@ -13,6 +13,52 @@ import {
 // 第三屏：群体拟合（NLME / ANA-03）
 // 取数据集 → 按受试者分组 → 调 C++ 内核拟合 CL。
 // 只读 + 一次计算调用：不在本屏改数据、不落库。
+// 残差图：内联 SVG，不引图表库（与运行页同一做法）。
+// 画的是 CWRES：±2 是常用参考带，超过 ±6 的点会被标红——先查点，不要直接删。
+function ResidualPlot({ points, xKey, title, ariaLabel }) {
+  if (!points || points.length === 0) return null;
+  const width = 360;
+  const height = 200;
+  const pad = 34;
+  const xValues = points.map((point) => point[xKey]).filter(Number.isFinite);
+  const xMin = Math.min(...xValues);
+  const xMax = Math.max(...xValues);
+  const span = xMax - xMin || 1;
+  const limit = Math.max(3, Math.ceil(Math.max(...points.map((point) => Math.abs(point.cwres))) + 0.5));
+  const xScale = (value) => pad + ((value - xMin) / span) * (width - pad * 2);
+  const yScale = (value) => height - pad - ((value + limit) / (2 * limit)) * (height - pad * 2);
+
+  return (
+    <figure className="pmx-chart">
+      <figcaption>{title}</figcaption>
+      <svg width={width} height={height} role="img" aria-label={ariaLabel}>
+        <rect x={pad} y={pad} width={width - pad * 2} height={height - pad * 2}
+              fill="none" stroke="var(--cds-border-subtle, #e0e0e0)" />
+        {[2, -2].map((value) => (
+          <line key={value} x1={pad} y1={yScale(value)} x2={width - pad} y2={yScale(value)}
+                stroke="#8d8d8d" strokeDasharray="4 3" />
+        ))}
+        <line x1={pad} y1={yScale(0)} x2={width - pad} y2={yScale(0)} stroke="#525252" />
+        {points.map((point, index) => (
+          <circle key={index} cx={xScale(point[xKey])} cy={yScale(point.cwres)} r={2.5}
+                  fill={Math.abs(point.cwres) > 6 ? "#da1e28" : "#0f62fe"} />
+        ))}
+        {[limit, 0, -limit].map((value) => (
+          <text key={value} x={pad - 4} y={yScale(value) + 3} fontSize="9" fill="#6f6f6f"
+                textAnchor="end">{value}</text>
+        ))}
+        <text x={pad} y={height - 12} fontSize="9" fill="#6f6f6f" textAnchor="middle">
+          {xMin.toFixed(1)}
+        </text>
+        <text x={width - pad} y={height - 12} fontSize="9" fill="#6f6f6f" textAnchor="middle">
+          {xMax.toFixed(1)}
+        </text>
+      </svg>
+    </figure>
+  );
+}
+
+
 export default function NlmeView({ projectId }) {
   const [dataset, setDataset] = useState("DS-PC-DEMO@1");
   const [dose, setDose] = useState(100);
@@ -183,6 +229,33 @@ export default function NlmeView({ projectId }) {
               <li><strong>本次使用了实验性 FOCE 口径，结果不得直接用于决策。</strong></li>
             )}
           </ul>
+
+          {result.residuals?.available && (
+            <div className="pmx-residuals">
+              <h3>残差诊断</h3>
+              <p className="pmx-muted">
+                n = {result.residuals.n_obs} · 均值 {result.residuals.mean.toFixed(2)} ·
+                标准差 {result.residuals.sd.toFixed(2)} · 离群 {result.residuals.n_outliers} 个
+                （|CWRES| &gt; 6 标红；正确设定下应近似 N(0, 1)）
+              </p>
+              <div className="pmx-charts">
+                <ResidualPlot points={result.residuals.points} xKey="time"
+                              title="残差 vs 时间（CWRES）" ariaLabel="条件加权残差随时间分布" />
+                <ResidualPlot points={result.residuals.points} xKey="pred"
+                              title="残差 vs 个体预测（CWRES）" ariaLabel="条件加权残差随个体预测分布" />
+              </div>
+              <ul className="pmx-list">
+                {(result.residuals.notes || []).map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {result.residuals && !result.residuals.available && (
+            <p className="pmx-muted">
+              残差没有算出来：{(result.residuals.notes || ["原因未知"]).join("；")}
+            </p>
+          )}
         </section>
       )}
     </div>
