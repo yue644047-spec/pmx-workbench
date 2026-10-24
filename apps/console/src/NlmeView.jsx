@@ -128,6 +128,7 @@ export default function NlmeView({ projectId }) {
         <p className="pmx-muted">
           当前只拟合 CL（V 固定为输入值）。默认 FO 口径的恢复性研究结果：偏差 +1.00%、RMSE 10.3%、
           96% 落在 ±20% 内。FOCE 未经参考实现对照，结果会被标记为实验性。
+          CL 后面的 ± 是渐近标准误（来自 OFV 在该点的曲率），受试者少于 10 人时偏小。
         </p>
       </section>
 
@@ -150,7 +151,14 @@ export default function NlmeView({ projectId }) {
           <dl className="pmx-stats">
             <div>
               <dt>CL (L/h)</dt>
-              <dd className="pmx-mono">{result.cl.toFixed(4)}</dd>
+              <dd className="pmx-mono">
+                {result.cl.toFixed(4)}
+                {typeof result.cl_se === "number" && (
+                  <span className="pmx-muted">
+                    {" "}± {result.cl_se.toFixed(3)}（RSE {result.cl_rse.toFixed(1)}%）
+                  </span>
+                )}
+              </dd>
             </div>
             <div>
               <dt>OFV</dt>

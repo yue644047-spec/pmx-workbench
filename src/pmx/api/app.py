@@ -1793,7 +1793,8 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         except ValueError as exc:
             raise BusinessRule(str(exc)) from exc
-        data = {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes}
+        data = {'cl': result.cl, 'ofv': result.ofv, 'iterations': result.iterations, 'converged': result.converged, 'all_inner_converged': result.all_inner_converged, 'experimental': result.experimental, 'subjects': result.subjects, 'notes': result.notes,
+                'cl_se': result.cl_se, 'cl_rse': result.cl_rse}
         if model_ref:
             from ..mod.fits import FitResultService
             subjects = body.get('subjects', [])
@@ -1833,6 +1834,7 @@ def create_app() -> FastAPI:
         from ..ana.nlme_diagnostics import (BootstrapConfig, VpcConfig, bootstrap_ci,
                                             clamp_bootstrap_replicates, clamp_vpc_simulations,
                                             vpc)
+        from ..ana.nlme_standard_errors import standard_errors
 
         gov = GovernanceService(session)
         gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
@@ -1857,9 +1859,19 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         except ValueError as exc:
             raise BusinessRule(str(exc)) from exc
+
+        # 标准误单独兜：算不出来不该拖垮区间与预测检查，但要如实说明为什么没有
+        try:
+            errors = standard_errors(subjects, config, fit=fit)
+            se_block = {'available': errors.usable,
+                        'se': errors.se, 'rse': errors.rse,
+                        'step': errors.step, 'notes': errors.notes}
+        except (ValueError, PermissionError) as exc:
+            se_block = {'available': False, 'se': {}, 'rse': {}, 'notes': [str(exc)]}
         return {'data': {
             'fit': {'cl': fit.cl, 'v': fit.v, 'ka': fit.ka, 'ofv': fit.ofv,
                     'converged': fit.converged, 'estimated': list(fit.estimated)},
+            'standard_errors': se_block,
             'bootstrap': {'estimates': interval.estimates,
                           'ci': {name: list(bounds) for name, bounds in interval.ci.items()},
                           'replicates': interval.replicates, 'n_success': interval.n_success,

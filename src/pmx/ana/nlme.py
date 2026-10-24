@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +98,8 @@ class NlmeFit:
     laplace: bool
     subjects: int
     notes: list[str] = field(default_factory=list)
+    cl_se: float | None = None       # CL 的渐近标准误；算不出时为 None（原因在 notes）
+    cl_rse: float | None = None      # 相对标准误，百分比
 
     @property
     def experimental(self) -> bool:
@@ -104,8 +107,9 @@ class NlmeFit:
 
 
 def fit_cl(subjects: Sequence[dict[str, Any]], config: NlmeConfig, *,
-           laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeFit:
-    """用 FO（默认）或 FOCE（实验）拟合群体清除率 CL。"""
+           laplace: bool = False, allow_experimental_foce: bool = False,
+           with_standard_error: bool = True) -> NlmeFit:
+    """用 FO（默认）或 FOCE（实验）拟合群体清除率 CL，并给出标准误。"""
     if not KERNEL_ACTIVE:
         raise KernelUnavailable(KERNEL_NOTE)
     config.validate()
@@ -116,17 +120,7 @@ def fit_cl(subjects: Sequence[dict[str, Any]], config: NlmeConfig, *,
     if not subjects:
         raise ValueError("没有受试者数据")
 
-    prepared = []
-    for index, subject in enumerate(subjects):
-        times = [float(t) for t in subject["times"]]
-        obs = [float(o) for o in subject["obs"]]
-        if len(times) != len(obs):
-            raise ValueError(f"第 {index} 个受试者的时间与观测长度不一致")
-        if not times:
-            raise ValueError(f"第 {index} 个受试者没有观测点")
-        prepared.append({"times": times, "obs": obs,
-                         "dose": float(subject.get("dose", config.dose)),
-                         "route": str(subject.get("route", config.route))})
+    prepared = _prepare_subjects(subjects, config.dose, config.route)
 
     raw = _kernel.nlme_fit_cl(
         prepared, config.v, ka=config.ka, f=config.f, tlag=config.tlag,
@@ -137,9 +131,30 @@ def fit_cl(subjects: Sequence[dict[str, Any]], config: NlmeConfig, *,
     notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
     if not raw["all_inner_converged"]:
         notes.append("部分个体的内层估计未收敛：结果需谨慎解读")
+
+    cl_se = cl_rse = None
+    if with_standard_error:
+        # 延迟导入：nlme_standard_errors 依赖本模块，放模块顶部会形成循环
+        from .nlme_standard_errors import SeConfig, _hessian, _inverse_spd
+
+        multi = NlmeMultiConfig(dose=config.dose, route=config.route,
+                                sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+                                omega_cl=config.omega_cl, tlag=config.tlag,
+                                estimate_v=False, estimate_ka=False,
+                                init_cl=raw["cl"], init_v=config.v, init_ka=config.ka)
+        evaluator = _build_ofv(prepared, multi, ("CL",), laplace=laplace, on_failure="raise")
+        try:
+            hessian = _hessian(evaluator, [math.log(raw["cl"])], SeConfig().step)
+            variance_log = 2.0 * _inverse_spd(hessian)[0][0]
+            cl_se = raw["cl"] * math.sqrt(variance_log)
+            cl_rse = 100.0 * cl_se / raw["cl"]
+        except (ValueError, InnerNotConverged) as exc:
+            notes.append(f"未给出标准误：{exc}")
+
     return NlmeFit(cl=raw["cl"], ofv=raw["ofv"], iterations=raw["iterations"],
                    converged=raw["converged"], all_inner_converged=raw["all_inner_converged"],
-                   laplace=laplace, subjects=len(prepared), notes=notes)
+                   laplace=laplace, subjects=len(prepared), notes=notes,
+                   cl_se=cl_se, cl_rse=cl_rse)
 
 
 # ---------------- 多参数外层优化（CL / V / Ka） ----------------
@@ -242,6 +257,75 @@ def _nelder_mead(f, x0: list[float], *, step: float, max_iter: int,
     return simplex[order[0]], values[order[0]], max_iter
 
 
+class InnerNotConverged(RuntimeError):
+    """某个受试者的内层估计没收敛。标准误计算里必须显式失败，不能拿罚函数值求导。"""
+
+
+def _prepare_subjects(subjects: Sequence[dict[str, Any]], default_dose: float,
+                      default_route: str) -> list[dict[str, Any]]:
+    """把调用方给的受试者数据规整成内核要的形状，顺带做长度校验。"""
+    prepared = []
+    for index, subject in enumerate(subjects):
+        times = [float(t) for t in subject["times"]]
+        obs = [float(o) for o in subject["obs"]]
+        if len(times) != len(obs):
+            raise ValueError(f"第 {index} 个受试者的时间与观测长度不一致")
+        if not times:
+            raise ValueError(f"第 {index} 个受试者没有观测点")
+        prepared.append({"times": times, "obs": obs,
+                         "dose": float(subject.get("dose", default_dose)),
+                         "route": str(subject.get("route", default_route))})
+    return prepared
+
+
+def _free_params(config: "NlmeMultiConfig") -> tuple[list[str], list[float]]:
+    """参与优化的参数名与对数尺度初值（只在正数上搜索，避免走出负值区）。"""
+    free: list[str] = []
+    x0: list[float] = []
+    for name, value, enabled in (("CL", config.init_cl, True),
+                                 ("V", config.init_v, config.estimate_v),
+                                 ("Ka", config.init_ka, config.estimate_ka)):
+        if enabled:
+            free.append(name)
+            x0.append(math.log(value))
+    return free, x0
+
+
+def _param_values(free: Sequence[str], theta: Sequence[float],
+                  config: "NlmeMultiConfig") -> dict[str, float]:
+    values = {"CL": config.init_cl, "V": config.init_v, "Ka": config.init_ka}
+    for name, raw in zip(free, theta):
+        values[name] = math.exp(raw)
+    return values
+
+
+def _build_ofv(prepared: Sequence[dict[str, Any]], config: "NlmeMultiConfig",
+               free: Sequence[str], *, laplace: bool,
+               on_failure: str = "penalty"):
+    """外层目标函数：对数尺度参数 → 全体受试者个体目标之和。
+
+    on_failure="penalty" 用于搜索（不收敛就罚出，别让搜索卡在一个失败点）；
+    on_failure="raise" 用于求二阶导（罚函数值 1e9 会把曲率算成假的）。
+    """
+    def ofv(theta: Sequence[float]) -> float:
+        values = _param_values(free, theta, config)
+        total = 0.0
+        for subject in prepared:
+            result = _kernel.nlme_estimate_ebe(
+                subject["times"], subject["obs"], subject["dose"], subject["route"],
+                values["CL"], values["V"], ka=values["Ka"], tlag=config.tlag,
+                sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+                omega_cl=config.omega_cl, laplace=laplace)
+            if not result["converged"]:
+                if on_failure == "raise":
+                    raise InnerNotConverged("内层估计未收敛，无法计算二阶导")
+                return 1e9
+            total += result["objective"]
+        return total
+
+    return ofv
+
+
 def fit_clvka(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
               laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeMultiFit:
     """用 FO（默认）联合估计群体 CL / V / Ka。
@@ -259,52 +343,23 @@ def fit_clvka(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
     if not subjects:
         raise ValueError("没有受试者数据")
 
-    prepared = []
-    for index, subject in enumerate(subjects):
-        times = [float(t) for t in subject["times"]]
-        obs = [float(o) for o in subject["obs"]]
-        if len(times) != len(obs):
-            raise ValueError(f"第 {index} 个受试者的时间与观测长度不一致")
-        if not times:
-            raise ValueError(f"第 {index} 个受试者没有观测点")
-        prepared.append({"times": times, "obs": obs,
-                         "dose": float(subject.get("dose", config.dose)),
-                         "route": str(subject.get("route", config.route))})
-
-    free: list[str] = []
-    x0: list[float] = []
-    import math as _math
-    for name, value, enabled in (("CL", config.init_cl, True),
-                                 ("V", config.init_v, config.estimate_v),
-                                 ("Ka", config.init_ka, config.estimate_ka)):
-        if enabled:
-            free.append(name)
-            x0.append(_math.log(value))
+    prepared = _prepare_subjects(subjects, config.dose, config.route)
+    free, x0 = _free_params(config)
 
     state = {"inner_ok": True}
+    base_ofv = _build_ofv(prepared, config, free, laplace=laplace, on_failure="penalty")
 
     def ofv(theta: list[float]) -> float:
-        values = {"CL": config.init_cl, "V": config.init_v, "Ka": config.init_ka}
-        for name, raw in zip(free, theta):
-            values[name] = _math.exp(raw)
-        total = 0.0
-        for subject in prepared:
-            result = _kernel.nlme_estimate_ebe(
-                subject["times"], subject["obs"], subject["dose"], subject["route"],
-                values["CL"], values["V"], ka=values["Ka"], tlag=config.tlag,
-                sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
-                omega_cl=config.omega_cl, laplace=laplace)
-            if not result["converged"]:
-                state["inner_ok"] = False
-                return 1e9          # 内层不收敛直接罚出，不参与比较
-            total += result["objective"]
+        total = base_ofv(theta)
+        if total >= 1e9:
+            state["inner_ok"] = False
         return total
 
     best, best_ofv, iterations = _nelder_mead(ofv, x0, step=config.step,
                                               max_iter=config.max_iter, tol=config.tol)
     fitted = {"CL": config.init_cl, "V": config.init_v, "Ka": config.init_ka}
     for name, raw in zip(free, best):
-        fitted[name] = _math.exp(raw)
+        fitted[name] = math.exp(raw)
 
     notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
     notes.append("外层为 Nelder-Mead 局部搜索，不保证全局最优；多峰时需换初值复核")

@@ -48,6 +48,12 @@ def test_诊断接口返回区间与VPC(client):
     assert 0.0 <= data["vpc"]["overall_coverage"] <= 1.0
     assert data["vpc"]["bins"], "VPC 至少要有一个时间点"
     assert data["fit"]["estimated"] == ["CL", "V", "Ka"]
+    # 一次调用同时给出标准误：报告要写「CL = x ± y」，没有它还得再调一次
+    errors = data["standard_errors"]
+    assert errors["available"] is True, errors.get("notes")
+    assert errors["se"]["CL"] > 0
+    assert 0.0 < errors["rse"]["CL"] < 100.0
+    assert set(errors["se"]) == {"CL", "V", "Ka"}
 
 
 def test_诊断次数被上限截断():
