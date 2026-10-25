@@ -337,6 +337,102 @@ def _build_ofv(prepared: Sequence[dict[str, Any]], config: "NlmeMultiConfig",
     return ofv
 
 
+@dataclass
+class NlmeIivConfig:
+    """三维个体间变异（CL / V / Ka 各自的对数正态变异）的拟合配置。
+
+    与 `NlmeMultiConfig` 的区别只有一点：那里只有 CL 随机，V/Ka 是纯群体参数；
+    这里 V 与 Ka 也可以随个体变化。omega_* 是**方差**（不是 CV），与内核口径一致。
+    """
+
+    dose: float
+    route: str = "oral"
+    sigma_prop: float = 0.10
+    sigma_add: float = 0.01
+    omega_cl: float = 0.20
+    omega_v: float = 0.05
+    omega_ka: float = 0.05
+    tlag: float = 0.0
+    init_cl: float = 3.0
+    init_v: float = 35.0
+    init_ka: float = 1.5
+    lower: float = 0.1
+    upper: float = 200.0
+    max_iter: int = 400
+
+    def validate(self) -> None:
+        if self.dose <= 0:
+            raise ValueError("剂量必须为正")
+        if self.route not in ("iv", "oral"):
+            raise ValueError("给药途径只能是 iv 或 oral")
+        if min(self.init_cl, self.init_v, self.init_ka) <= 0:
+            raise ValueError("初值必须为正")
+        if self.sigma_prop < 0 or self.sigma_add < 0:
+            raise ValueError("残差变异不能为负")
+        if self.sigma_prop == 0 and self.sigma_add == 0:
+            raise ValueError("比例与加和残差不能同时为 0")
+        for name, value in (("omega_cl", self.omega_cl), ("omega_v", self.omega_v),
+                            ("omega_ka", self.omega_ka)):
+            if value < 0:
+                raise ValueError(f"{name} 不能为负（0 表示该维不随机）")
+        if self.omega_cl == 0 and self.omega_v == 0 and self.omega_ka == 0:
+            raise ValueError("至少给一维个体间变异")
+        if not 0 < self.lower < self.upper:
+            raise ValueError("搜索区间非法")
+
+
+def fit_clvka_iiv(subjects: Sequence[dict[str, Any]], config: NlmeIivConfig, *,
+                  laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeMultiFit:
+    """联合估计群体 CL/V/Ka，并允许 V 与 Ka 也有个体间变异（FO 口径）。
+
+    内层由内核做多维 Nelder-Mead 求每个人的 EBE，外层同样在内核里做。
+    为什么值得多这一维：只让 CL 随机时，V 与 Ka 的个体差异会被挤进 CL 的变异，
+    典型值的偏差与 ω 的估计都会跟着走样。
+    """
+    if not KERNEL_ACTIVE:
+        raise KernelUnavailable(KERNEL_NOTE)
+    config.validate()
+    if laplace and not allow_experimental_foce:
+        raise PermissionError(
+            "FOCE（Laplace）口径尚未与外部参考实现对照，默认拒绝执行。"
+            "如确需实验，请显式传 allow_experimental_foce=True，结果会被标记为实验性。")
+    if not subjects:
+        raise ValueError("没有受试者数据")
+
+    prepared = _prepare_subjects(subjects, config.dose, config.route)
+    result = _kernel.nlme_multi_fit(
+        prepared, init_cl=config.init_cl, init_v=config.init_v, init_ka=config.init_ka,
+        tlag=config.tlag, sigma_prop=config.sigma_prop, sigma_add=config.sigma_add,
+        omega_cl=config.omega_cl, omega_v=config.omega_v, omega_ka=config.omega_ka,
+        lower=config.lower, upper=config.upper, max_iter=config.max_iter,
+        laplace=laplace)
+
+    notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
+    notes.append("三维个体间变异为新增能力：已用已知真值的模拟数据校验恢复，"
+                 "但尚未与 NONMEM/nlmixr2 对照")
+    notes.append("外层为 Nelder-Mead 局部搜索，不保证全局最优；多峰时需换初值复核")
+    if not result["all_inner_converged"]:
+        notes.append("存在内层未收敛的受试者：个体估计需逐人复核")
+    return NlmeMultiFit(cl=result["cl"], v=result["v"], ka=result["ka"],
+                        ofv=result["ofv"], iterations=0,
+                        converged=result["converged"],
+                        all_inner_converged=result["all_inner_converged"],
+                        subjects=len(prepared), estimated=("CL", "V", "Ka"), notes=notes)
+
+
+def nlme_multi_ebe(*, times: Sequence[float], obs: Sequence[float], dose: float,
+                   route: str, cl: float, v: float, ka: float,
+                   sigma_prop: float = 0.1, sigma_add: float = 0.0,
+                   omega_cl: float = 0.1, omega_v: float = 0.0,
+                   omega_ka: float = 0.0, laplace: bool = False) -> dict[str, Any]:
+    """单个受试者的多维 EBE（个体估计），用于诊断与作图。"""
+    if not KERNEL_ACTIVE:
+        raise KernelUnavailable(KERNEL_NOTE)
+    return dict(_kernel.nlme_multi_ebe(list(times), list(obs), dose, route, cl, v, ka,
+                                      1.0, 0.0, sigma_prop, sigma_add, omega_cl,
+                                      omega_v, omega_ka, laplace))
+
+
 def fit_clvka(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
               laplace: bool = False, allow_experimental_foce: bool = False) -> NlmeMultiFit:
     """用 FO（默认）联合估计群体 CL / V / Ka。

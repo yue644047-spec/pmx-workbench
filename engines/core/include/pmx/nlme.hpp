@@ -98,5 +98,69 @@ OfvFit fit_cl(const std::vector<SubjectData>& subjects, const Theta& theta,
 double ofv_at_cl(const std::vector<SubjectData>& subjects, const Theta& theta,
                  const Variance& var, double cl, bool laplace = true);
 
+
+// ---------------- 多维随机效应（CL、V、Ka 各自的对数正态变异） ----------------
+//
+// 为什么要有这一层：单维（只有 CL）在报告里报 CL/V/Ka 三个典型值时，
+// V 与 Ka 的个体差异会被硬塞进 CL 的变异里，估计跟着走样。
+// 这里把随机效应扩成三维，其余口径（比例/加和残差、Laplace 修正）与单维完全一致。
+//
+// 与单维实现的关系：单维函数保持原样不动，三维是新增的独立路径，
+// 两者在 omega_v = omega_ka = 0 时应给出相同结果（用这条做一致性校验）。
+
+struct MultiVariance {
+    double sigma_prop{0.1};
+    double sigma_add{0.0};
+    double omega_cl{0.1};
+    double omega_v{0.0};
+    double omega_ka{0.0};
+};
+
+struct Eta3 {
+    double cl{0.0};
+    double v{0.0};
+    double ka{0.0};
+};
+
+Theta apply_eta3(const Theta& theta, const Eta3& eta);
+
+// 个体目标（三维版）：
+//   obj(η) = Σ_j [ r_j²/v_j + ln v_j ] + Σ_k η_k²/ω_k [+ ln det(H) 若 laplace]
+// 其中 H 为个体目标对 η 的曲率（数据项 Σ g gᵀ/v 加上先验的 1/ω）。
+double multi_objective(const SubjectData& data, const Theta& theta,
+                       const MultiVariance& var, const Eta3& eta, bool laplace = false);
+
+struct Ebe3Result {
+    Eta3 eta{};
+    double objective{0.0};
+    int iterations{0};
+    bool converged{false};
+};
+
+Ebe3Result estimate_ebe3(const SubjectData& data, const Theta& theta,
+                         const MultiVariance& var, double bound = 3.0,
+                         int max_iter = 200, double tol = 1e-8, bool laplace = false);
+
+std::vector<Ebe3Result> fit_all3(const std::vector<SubjectData>& subjects, const Theta& theta,
+                                 const MultiVariance& var, bool laplace = false);
+
+double multi_ofv(const std::vector<SubjectData>& subjects, const Theta& theta,
+                 const MultiVariance& var, bool laplace = false);
+
+struct MultiFit {
+    double cl{0.0};
+    double v{0.0};
+    double ka{0.0};
+    double ofv{0.0};
+    int iterations{0};
+    bool converged{false};
+    bool all_inner_converged{false};
+};
+
+// 外层：在 log(CL)、log(V)、log(Ka) 上做 Nelder-Mead（固定 ω 与 σ）。
+MultiFit fit_clvka_iiv(const std::vector<SubjectData>& subjects, const Theta& init,
+                       const MultiVariance& var, double lower = 0.1, double upper = 100.0,
+                       int max_iter = 400, double tol = 1e-8, bool laplace = false);
+
 }  // namespace nlme
 }  // namespace pmx

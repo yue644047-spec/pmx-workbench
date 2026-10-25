@@ -195,6 +195,107 @@ PYBIND11_MODULE(pmx_core, m) {
        py::arg("f") = 1.0, py::arg("tlag") = 0.0, py::arg("sigma_prop") = 0.05,
        py::arg("sigma_add") = 0.0, py::arg("omega_cl") = 0.1, py::arg("laplace") = false);
 
+    // ---------------- NLME 多维随机效应（CL / V / Ka） ----------------
+    auto load_subjects = [](py::list subjects) {
+        std::vector<pmx::nlme::SubjectData> data;
+        for (auto item : subjects) {
+            py::dict d = py::cast<py::dict>(item);
+            pmx::nlme::SubjectData s;
+            s.times = py::cast<std::vector<double>>(d["times"]);
+            s.obs = py::cast<std::vector<double>>(d["obs"]);
+            s.dose = py::cast<double>(d["dose"]);
+            s.route = py::cast<std::string>(d["route"]) == "oral" ? pmx::pk::Route::Oral
+                                                                 : pmx::pk::Route::IvBolus;
+            data.push_back(s);
+        }
+        return data;
+    };
+
+    m.def("nlme_multi_objective",
+          [](const std::vector<double>& times, const std::vector<double>& obs, double dose,
+             const std::string& route, double cl, double v, double ka, double f, double tlag,
+             double sigma_prop, double sigma_add, double omega_cl, double omega_v,
+             double omega_ka, double eta_cl, double eta_v, double eta_ka, bool laplace) {
+              pmx::nlme::SubjectData data{times, obs, dose,
+                                          route == "oral" ? pmx::pk::Route::Oral
+                                                          : pmx::pk::Route::IvBolus};
+              return pmx::nlme::multi_objective(
+                  data, {cl, v, ka, f, tlag},
+                  {sigma_prop, sigma_add, omega_cl, omega_v, omega_ka},
+                  {eta_cl, eta_v, eta_ka}, laplace);
+          },
+          py::arg("times"), py::arg("obs"), py::arg("dose"), py::arg("route"),
+          py::arg("cl"), py::arg("v"), py::arg("ka") = 1.0, py::arg("f") = 1.0,
+          py::arg("tlag") = 0.0, py::arg("sigma_prop") = 0.1, py::arg("sigma_add") = 0.0,
+          py::arg("omega_cl") = 0.1, py::arg("omega_v") = 0.0, py::arg("omega_ka") = 0.0,
+          py::arg("eta_cl") = 0.0, py::arg("eta_v") = 0.0, py::arg("eta_ka") = 0.0,
+          py::arg("laplace") = false);
+
+    m.def("nlme_multi_ebe",
+          [](const std::vector<double>& times, const std::vector<double>& obs, double dose,
+             const std::string& route, double cl, double v, double ka, double f, double tlag,
+             double sigma_prop, double sigma_add, double omega_cl, double omega_v,
+             double omega_ka, bool laplace) {
+              pmx::nlme::SubjectData data{times, obs, dose,
+                                          route == "oral" ? pmx::pk::Route::Oral
+                                                          : pmx::pk::Route::IvBolus};
+              const auto r = pmx::nlme::estimate_ebe3(
+                  data, {cl, v, ka, f, tlag},
+                  {sigma_prop, sigma_add, omega_cl, omega_v, omega_ka}, 3.0, 200, 1e-8,
+                  laplace);
+              py::dict out;
+              out["eta_cl"] = r.eta.cl;
+              out["eta_v"] = r.eta.v;
+              out["eta_ka"] = r.eta.ka;
+              out["objective"] = r.objective;
+              out["converged"] = r.converged;
+              return out;
+          },
+          py::arg("times"), py::arg("obs"), py::arg("dose"), py::arg("route"),
+          py::arg("cl"), py::arg("v"), py::arg("ka") = 1.0, py::arg("f") = 1.0,
+          py::arg("tlag") = 0.0, py::arg("sigma_prop") = 0.1, py::arg("sigma_add") = 0.0,
+          py::arg("omega_cl") = 0.1, py::arg("omega_v") = 0.0, py::arg("omega_ka") = 0.0,
+          py::arg("laplace") = false);
+
+    m.def("nlme_multi_ofv",
+          [load_subjects](py::list subjects, double cl, double v, double ka, double f,
+                          double tlag, double sigma_prop, double sigma_add, double omega_cl,
+                          double omega_v, double omega_ka, bool laplace) {
+              const auto data = load_subjects(subjects);
+              return pmx::nlme::multi_ofv(
+                  data, {cl, v, ka, f, tlag},
+                  {sigma_prop, sigma_add, omega_cl, omega_v, omega_ka}, laplace);
+          },
+          py::arg("subjects"), py::arg("cl"), py::arg("v"), py::arg("ka") = 1.0,
+          py::arg("f") = 1.0, py::arg("tlag") = 0.0, py::arg("sigma_prop") = 0.1,
+          py::arg("sigma_add") = 0.0, py::arg("omega_cl") = 0.1, py::arg("omega_v") = 0.0,
+          py::arg("omega_ka") = 0.0, py::arg("laplace") = false);
+
+    m.def("nlme_multi_fit",
+          [load_subjects](py::list subjects, double init_cl, double init_v, double init_ka,
+                          double f, double tlag, double sigma_prop, double sigma_add,
+                          double omega_cl, double omega_v, double omega_ka, double lower,
+                          double upper, int max_iter, bool laplace) {
+              const auto data = load_subjects(subjects);
+              const auto r = pmx::nlme::fit_clvka_iiv(
+                  data, {init_cl, init_v, init_ka, f, tlag},
+                  {sigma_prop, sigma_add, omega_cl, omega_v, omega_ka}, lower, upper,
+                  max_iter, 1e-8, laplace);
+              py::dict out;
+              out["cl"] = r.cl;
+              out["v"] = r.v;
+              out["ka"] = r.ka;
+              out["ofv"] = r.ofv;
+              out["converged"] = r.converged;
+              out["all_inner_converged"] = r.all_inner_converged;
+              return out;
+          },
+          py::arg("subjects"), py::arg("init_cl") = 3.0, py::arg("init_v") = 30.0,
+          py::arg("init_ka") = 1.5, py::arg("f") = 1.0, py::arg("tlag") = 0.0,
+          py::arg("sigma_prop") = 0.1, py::arg("sigma_add") = 0.0, py::arg("omega_cl") = 0.1,
+          py::arg("omega_v") = 0.0, py::arg("omega_ka") = 0.0, py::arg("lower") = 0.1,
+          py::arg("upper") = 100.0, py::arg("max_iter") = 400, py::arg("laplace") = false);
+
     m.def(
         "bench_decay",
         [](int steps) {
