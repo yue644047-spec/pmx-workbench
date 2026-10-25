@@ -86,6 +86,42 @@ class ReportService:
         self.session.flush()
         return report
 
+    def generate_reproduction(self, *, project_id: str, template_version: str,
+                              outcome: dict, actor: str, trace_id: str = "") -> Report:
+        """从一次论文复现生成报告草稿。
+
+        与 `generate` 的区别：来源不是运行任务，而是一次复现的指纹。
+        **前置仍然是 QG5 放行**——自动化可以准备材料，但不能替人签字。
+        """
+        from .from_reproduction import fingerprint_of, values_from_reproduction
+
+        fingerprint = fingerprint_of(outcome)
+        self.gates.require_released(gate="QG5", object_type="paper_reproduction",
+                                    object_id=fingerprint,
+                                    hint="论文复现结论须先过 QG5 评审才能进报告。")
+        values, l3, sections = values_from_reproduction(outcome)
+        for field, entry in l3.items():
+            if field in values and not _same(values[field], entry.get("value")):
+                raise BusinessRule(f"报告取值与复现结果不一致：{field}")
+        version = 1 + max([r.version for r in self.versions(project_id=project_id)] or [0])
+        report = Report(project_id=project_id, version=version,
+                        template_version=template_version, author=actor,
+                        source_run_id=f"repro:{fingerprint}", values=dict(values),
+                        provenance={field: entry.get("ref", "") for field, entry in l3.items()},
+                        sections=list(sections))
+        report.content_hash = content_hash({"values": values, "sections": report.sections,
+                                            "template": template_version})
+        self.session.add(report)
+        self.session.flush()
+        self.audit.record(actor_id=actor, action="create", object_type="report",
+                          object_id=report.ref, trace_id=trace_id,
+                          after={"template": template_version,
+                                 "source": f"repro:{fingerprint}",
+                                 "fields": len(values),
+                                 "content_hash": report.content_hash})
+        self.session.flush()
+        return report
+
     def mark_source_updated(self, *, run_id: str, actor: str, trace_id: str = "") -> list[str]:
         """② 数据源更新 → 引用它的未归档报告标记为过期。已归档产物不可改，只记审计。"""
         stale, frozen = [], []

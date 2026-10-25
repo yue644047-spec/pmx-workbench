@@ -53,5 +53,14 @@ def test_正文没有表时返回阻塞而不是硬凑(client):
     assert data["next_actions"]
 
 
+def test_一键复现会写审计(client, audit_reader):
+    client.post(f"{BASE}/ai/reproduce/auto", headers={"X-User-Id": "admin"},
+                json={"text": REPORT})
+    events = [e for e in audit_reader(object_type="paper_reproduction")
+              if e.action == "reproduce"]
+    assert events, "复现没有留下审计事件"
+    assert events[-1].outcome in ("allow", "deny")
+
+
 def test_需要认证(client):
     assert client.post(f"{BASE}/ai/reproduce/auto", json={"text": REPORT}).status_code == 401

@@ -35,7 +35,9 @@ ACTIONS = ("create", "read", "update", "delete", "export", "sign", "authorize",
            # 取消与重跑：审计要能单独筛出来，而不是混在 update 里
            "cancel", "retry",
            # 审计链例行校验：合规检查本身也要能被筛出来
-           "verify")
+           "verify",
+           # 论文复现：自动跑引擎也得留痕，否则「跑过没跑过」说不清
+           "reproduce")
 
 
 class AuditImmutable(PlatformError):

@@ -2534,8 +2534,39 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         from ..ai.reproduce_record import record_reproduction, to_markdown
         record_reproduction(gov.audit, outcome, actor=p.user_id, trace_id=p.trace_id)
-        return {'data': {**outcome, 'summary': summarise(outcome),
-                         'record_markdown': to_markdown(outcome)}}
+        payload = {**outcome, 'summary': summarise(outcome),
+                   'record_markdown': to_markdown(outcome)}
+
+        # 自动化的边界在这儿：能替你把材料备齐，不能替你签字。
+        if body.get('open_gate'):
+            from ..gov.quality import QualityGateService
+            from ..rep.from_reproduction import fingerprint_of
+            fingerprint = fingerprint_of(outcome)
+            gates = QualityGateService(session)
+            record = gates.open_gate(
+                gate='QG5', object_type='paper_reproduction', object_id=fingerprint,
+                author=p.user_id,
+                evidence={'对照 SAP 的结论': summarise(outcome),
+                          '偏离清单': '、'.join(
+                              f'{name} {100 * value:+.1f}%'
+                              for name, value in (outcome.get('reproduction') or {}
+                                                  ).get('deviations', {}).items()) or '无'},
+                trace_id=p.trace_id)
+            payload['gate'] = {'id': record.id, 'ref': record.ref,
+                               'state': record.state,
+                               'note': '已开 QG5：复核签署需人工填写后提交放行'}
+        if body.get('file_report'):
+            from ..rep.service import ReportService
+            try:
+                report = ReportService(session).generate_reproduction(
+                    project_id=body['project_id'], template_version='REPRO-1',
+                    outcome=outcome, actor=p.user_id, trace_id=p.trace_id)
+            except Exception as exc:                    # noqa: BLE001 未放行是预期分支
+                raise BusinessRule(f'报告未生成：{exc}') from exc
+            payload['report'] = {'id': report.id, 'ref': report.ref,
+                                 'version': report.version,
+                                 'content_hash': report.content_hash}
+        return {'data': payload}
 
     @app.get(f'/api/{API_VERSION}/system/database')
     def system_database(session=Depends(session_dep), p: Principal=Depends(principal)):
