@@ -732,6 +732,45 @@ def create_app() -> FastAPI:
         config = NcaConfig(**{k: v for k, v in body.get('config', {}).items() if k in NcaConfig.__dataclass_fields__})
         return {'data': service.run_nca(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=rows, config=config, actor=p.user_id, dataset_version=int(body.get('dataset_version', 1)), task_id=body.get('task_id', ''), engine_ref=body.get('engine_ref', ''), trace_id=p.trace_id)}
 
+    @app.post(f'/api/{API_VERSION}/ana/be/analyse')
+    def analyse_be(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''生物等效性统计：对数尺度、90% 置信区间、TOST。
+
+        `metrics` 形如 `{"AUC": {"test": [...], "reference": [...]}}`。
+        判定只认「90% 区间整段落在 80%–125% 内」，点估计在限内不算数。
+        '''
+
+        from ..ana.be import BeConfig, analyse
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        raw = body.get('metrics') or {}
+        if not isinstance(raw, dict) or not raw:
+            raise BusinessRule('metrics 必须是非空对象：{"AUC": {"test": [...], "reference": [...]}}')
+        metrics = {}
+        for name, item in raw.items():
+            if not isinstance(item, dict) or 'test' not in item or 'reference' not in item:
+                raise BusinessRule(f'指标 {name} 需要 test 与 reference 两个数组')
+            metrics[str(name)] = (item['test'], item['reference'])
+        try:
+            config = BeConfig(**{k: v for k, v in (body.get('config') or {}).items()
+                                 if k in BeConfig.__dataclass_fields__})
+            result = analyse(metrics, config=config)
+        except TypeError as exc:
+            raise PlatformError(f'配置字段不合法：{exc}') from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {
+            'all_equivalent': result.all_equivalent,
+            'design': result.config.design,
+            'alpha': result.config.alpha,
+            'limits': [result.config.lower, result.config.upper],
+            'metrics': [{'name': item.name, 'n': item.n, 'ratio': item.ratio,
+                         'ci': list(item.ci), 'tost_p': item.tost_p,
+                         'equivalent': item.equivalent,
+                         'warnings': item.warnings} for item in result.metrics],
+            'notes': result.notes}}
+
     @app.post(f'/api/{API_VERSION}/ana/reviews/{{review_id}}/release')
     def release_review(review_id: str, body: dict[str, Any], session=Depends(session_dep), p: Principal=Depends(principal)):
         '''ANA-14：放行即登记 QG5 门记录，未过 QG5 的结果不得进入成文环节。'''
