@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """FOCE / FO 外层拟合的验收测试。
 
-**两种模式的行为不同，必须分开测，不能混着说"拟合准"：**
+**两种模式的口径不同，必须分开测：**
 
-- laplace=False（FO，无 Laplace 项）：在「观测无残余误差 + η 固定」的合成数据上，
-  能恢复到 1e-3 相对误差。相当于**条件拟合**（已知个体偏差时的表现）。
-- laplace=True（FOCE，含 G·Ω·G'）：目标函数变成边缘似然的近似，
-  同一组数据上 CL 估到 1.399（真值 1.5，偏低约 6.8%）。
-  **这不是 bug 的判决**，而是"边缘估计 + 8 个个体 + 无重复"这组条件下的预期行为；
-  但也不能据此说 FOCE 准 —— **精度需要恢复性研究（多次重复、加入残余误差、更多个体）才能声称**。
+- laplace=False（FO）：个体目标 = 残差项 + η²/ω 的先验惩罚。
+- laplace=True（Laplace）：观测方差不变，目标里**加** log(Σ G²/v + 1/ω) 归一化项。
 
-本文件断言的是「各模式的既定行为与方向」，不是「FOCE 已达到精度要求」。
+2026-10-25 之前 laplace=True 是把 G²·ω 加进观测方差、同时又留 η²/ω 的先验惩罚，
+等于把随机效应边缘化一次又当固定效应罚一次；压力测试里偏差反而比 FO 大
+（CL −8% vs +4%）。改成正确口径后，恢复性研究（engines/core/recovery_study.py，
+100 次重复）给出 FOCE 偏差 +0.77% / RMSE 10.3% / 96% 落 ±20% 内，与 FO 相当。
+
+本文件锁的是「新口径的既定性质」：目标值等于 FO 目标 + 信息阵的对数、无残余误差时
+两种口径给出几乎相同的估计。FOCE 是否达到生产可用，仍取决于有没有参考实现对照。
 """
 
 from __future__ import annotations
@@ -79,30 +81,57 @@ def test_FO模式改变真值也能恢复():
     assert abs(result["cl"] - 3.0) / 3.0 < 1e-3, result
 
 
-def test_FOCE与FO给出不同估计且仍在真值附近():
-    """Laplace 项必须真的影响估计（否则等于没实现），且不应离谱。"""
+def test_FOCE同样能恢复真值():
+    """无残余误差 + 已知个体偏差时，两种口径都应回到真值附近。"""
+    result = fit(make_subjects(), laplace=True)
+    assert result["converged"] is True and result["all_inner_converged"] is True
+    assert abs(result["cl"] - CL_TRUE) / CL_TRUE < 1e-3, result
+
+
+def test_新口径下FO与FOCE在这个数据集上几乎一致():
+    """记录口径修正后的行为：差别从 6.8% 缩到 1e-5 量级。
+
+    旧口径（G²·ω 进方差）会把估计拉低到 1.399；现在两者都回到 1.5001。
+    这条不是为了证明谁更准，而是防止有人把方差修正悄悄加回去。
+    """
     subjects = make_subjects()
     fo = fit(subjects, laplace=False)["cl"]
     foce = fit(subjects, laplace=True)["cl"]
-    assert abs(foce - fo) > 1e-3, (fo, foce)
-    assert 0.7 * CL_TRUE < foce < 1.3 * CL_TRUE, foce
+    assert abs(foce - fo) / CL_TRUE < 1e-4, (fo, foce)
 
 
-def test_FOCE的偏低是本次数据集的性质而非随机波动():
-    """换一档 omega，FOCE 仍应偏低；若时而高时而低，说明实现不稳定。"""
-    subjects = make_subjects()
-    lows = [fit(subjects, laplace=True, omega_cl=w)["cl"] for w in (0.1, 0.2, 0.4)]
-    assert all(cl < CL_TRUE for cl in lows), lows
+def test_不同omega下FOCE都接近真值():
+    for weight in (0.1, 0.2, 0.4):
+        result = fit(make_subjects(), laplace=True, omega_cl=weight)
+        assert abs(result["cl"] - CL_TRUE) / CL_TRUE < 2e-3, (weight, result["cl"])
 
 
-def test_omega趋零时FOCE与FO的目标值趋于一致():
-    """Laplace 项与 omega 成正比：omega 极小时两项应几乎相同。"""
-    subjects = make_subjects()
-    a = ofv(subjects, CL_TRUE, laplace=True, omega_cl=1e-10)
-    b = ofv(subjects, CL_TRUE, laplace=False, omega_cl=1e-10)
-    # 目标值本身很大（omega 极小时先验惩罚主导），必须比较**相对差**：
-    # 绝对差 0.045 落在 19726 的基数上是 2e-6，属数值噪声。
-    assert abs(a - b) / abs(b) < 1e-4, (a, b)
+def test_Laplace目标等于FO目标加上信息阵的对数():
+    """这是新口径的定义式：obj_laplace − obj_fo = log(1/ω + Σ G²/v)。
+
+    直接按公式复算一遍，能同时抓住「忘了加」和「又改回加方差」两种改坏。
+    """
+    subject = make_subjects()[0]
+    eta, omega, sigma, h = 0.0, 0.2, 0.01, 1e-5
+
+    def objective(laplace: bool) -> float:
+        return pmx_core.nlme_subject_objective(
+            subject["times"], subject["obs"], subject["dose"], subject["route"],
+            CL_TRUE, V, ka=1.0, f=1.0, tlag=0.0, sigma_prop=sigma, sigma_add=0.0,
+            omega_cl=omega, eta=eta, laplace=laplace)
+
+    def predictions(value: float) -> list[float]:
+        return pmx_core.pk_predict(subject["route"], CL_TRUE * math.exp(value), V,
+                                   ka=1.0, f=1.0, tlag=0.0, dose=subject["dose"],
+                                   times=subject["times"])
+
+    center = predictions(eta)
+    plus = predictions(eta + h)
+    minus = predictions(eta - h)
+    gradient = [(a - b) / (2.0 * h) for a, b in zip(plus, minus)]
+    information = 1.0 / omega + sum(
+        g * g / ((sigma * p) ** 2) for g, p in zip(gradient, center))
+    assert abs((objective(True) - objective(False)) - math.log(information)) < 1e-8
 
 
 def test_非法搜索区间被拒绝():

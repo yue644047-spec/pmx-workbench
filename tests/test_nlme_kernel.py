@@ -34,8 +34,8 @@ def ebe(obs, *, omega: float = 0.1, sigma: float = 0.05, route: str = "iv", ka: 
         laplace: bool = False):
     """默认 laplace=False（条件口径）：内层恢复精度的结论只在条件口径下成立。
 
-    laplace=True 会把 G²·ω 计入观测方差（观测信息变弱），η̂ 因此被拉得更小——
-    那是 FOCE 的既定行为，不是偏差，故单独测方向。
+    laplace=True 是 Laplace 近似：观测方差不变，目标里加 log(Σ G²/v + 1/ω)。
+    它主要改变目标函数的取值，对 η̂ 的影响很小（见 test_Laplace项进入目标函数）。
     """
     return pmx_core.nlme_estimate_ebe(TIMES, obs, DOSE, route, CL, V, ka=ka, f=1.0, tlag=0.0,
                                       sigma_prop=sigma, sigma_add=0.0, omega_cl=omega,
@@ -121,16 +121,18 @@ def test_目标函数随先验熵变化():
     assert b > a, "omega 变小时先验惩罚应加重，目标值应更大"
 
 
-def test_Laplace项确实改变个体估计():
-    """Laplace 项必须真的进入内层目标（否则等于没实现）。
+def test_Laplace项进入目标函数而不是靠改方差():
+    """2026-10-25 换了口径：观测方差不动，目标里补 log(Σ G²/v + 1/ω)。
 
-    **不宣称固定的收缩方向**：实测在 omega=0.1 时 FOCE 的 |η̂| 更小（0.238 vs 0.304），
-    在 omega=0.5 时反而更大（0.259 vs 0.160）。原因是 G²·ω 会随预测值变化，
-    改变了各时间点在目标里的相对权重 —— 方向是数据与 omega 相关的。
-    可验证的稳定性质只有两条：① 两者不同；② omega→0 时趋于一致（外层测试覆盖）。
+    旧口径把 G²·ω 加进观测方差，还把 η²/ω 留着——等于边缘化一次又罚一次，
+    压力测试里偏差比 FO 还大。新口径下可验证的性质变成：
+    ① 目标值明显改变（log 信息项是 O(1) 量级）；② η̂ 只微调（0.3014 → 0.3012）。
     """
     obs = obs_from_eta(0.3)
+    fo_obj = objective(obs, 0.3, omega=0.5, laplace=False)
+    foce_obj = objective(obs, 0.3, omega=0.5, laplace=True)
+    assert abs(foce_obj - fo_obj) > 0.1, (fo_obj, foce_obj)
     fo = ebe(obs, omega=0.5, laplace=False)["eta"]
     foce = ebe(obs, omega=0.5, laplace=True)["eta"]
-    assert abs(foce - fo) > 1e-3, (fo, foce)
+    assert abs(foce - fo) < 0.05, (fo, foce)
     assert math.isfinite(foce)

@@ -1766,7 +1766,7 @@ def create_app() -> FastAPI:
         '''用 C++ 内核拟合群体清除率 CL。
 
         默认 FO 口径（恢复性研究：偏差 +1.00%、RMSE 10.3%、±20% 内 96%）。
-        FOCE 未经参考实现对照（偏差 +5.45%），**默认拒绝**，须显式 allow_experimental_foce。
+        FOCE（Laplace）尚未与外部参考实现对照，**默认拒绝**，须显式 allow_experimental_foce；内部恢复性研究偏差 +0.77%、与 FO 相当。
 
         可选自动登记：请求带 `project_id` 与 `model`（ID 或 CODE@VERSION）时，
         拟合成功后把 OFV/参数个数/观测数写入 mod_fit_result，供模型比较直接使用。

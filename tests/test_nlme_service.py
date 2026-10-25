@@ -54,13 +54,13 @@ def test_默认FO能拟合且带恢复性研究说明():
 def test_FOCE默认被拒绝():
     with pytest.raises(PermissionError) as err:
         nlme.fit_cl(subjects(), config(), laplace=True)
-    assert "未与参考实现对照" in str(err.value) or "未经参考实现对照" in str(err.value)
+    assert "参考实现对照" in str(err.value)
 
 
 def test_显式开启FOCE后结果被标记为实验性():
     result = nlme.fit_cl(subjects(), config(), laplace=True, allow_experimental_foce=True)
     assert result.experimental is True
-    assert any("FOCE 偏差" in note for note in result.notes)
+    assert any("FOCE" in note and "偏差" in note for note in result.notes)
 
 
 @pytest.mark.parametrize("bad", [

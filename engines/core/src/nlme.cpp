@@ -40,7 +40,11 @@ double subject_objective(const SubjectData& data, const Theta& theta, const Vari
         throw std::invalid_argument("时间与观测长度不一致");
     if (var.omega_cl <= 0) throw std::invalid_argument("omega_cl 必须为正");
     const std::vector<double> pred = predict_at(data, theta, eta);
-    // Laplace / FOCE：G_j = ∂f_j/∂η（中心差分），把 G_j²·ω 加到观测方差里
+    // Laplace 近似：先在 η̂ 处算个体目标的曲率，再补上 log|H|/2 的归一化项。
+    // 旧实现是把 G_j²·ω 加进观测方差、同时保留 η²/ω 的先验惩罚——那等于把
+    // 随机效应既边缘化了一次又当固定效应罚了一次，口径自相矛盾，
+    // 压力测试里偏差反而比 FO 大（CL −8% 对 +4%）。
+    // G_j = ∂f_j/∂η 用中心差分。
     std::vector<double> g;
     if (laplace) {
         const double h = 1e-5 * std::max(1.0, std::abs(eta));
@@ -51,14 +55,16 @@ double subject_objective(const SubjectData& data, const Theta& theta, const Vari
             g[j] = (plus[j] - minus[j]) / (2.0 * h);
     }
     double obj = 0.0;
+    double information = 1.0 / var.omega_cl;      // 先验曲率
     for (std::size_t j = 0; j < pred.size(); ++j) {
-        double v = residual_variance(pred[j], var);
-        if (laplace) v += g[j] * g[j] * var.omega_cl;
+        const double v = residual_variance(pred[j], var);
         if (v <= 0) throw std::invalid_argument("观测方差非正：检查 sigma 与 omega 设定");
         const double r = data.obs[j] - pred[j];
         obj += r * r / v + std::log(v);
+        if (laplace) information += g[j] * g[j] / v;   // 数据曲率
     }
     obj += eta * eta / var.omega_cl;      // 个体间变异的先验惩罚
+    if (laplace) obj += std::log(information);    // 归一化项（常数 -log π 省略）
     return obj;
 }
 

@@ -5,9 +5,11 @@
 
 1. **默认 FO 口径**（`laplace=False`）。恢复性研究（100 次重复、20 个体、σ=10%）
    给出偏差 +1.00%、RMSE 10.3%、96% 落在 ±20% 内，可作为一期能力。
-2. **FOCE 口径是实验性的**（`laplace=True`）：同一研究下偏差 +5.45%，且**未与任何参考实现
-   （NONMEM / nlmixr2）对照**。因此默认**拒绝**使用，必须显式传 `allow_experimental_foce=True`，
-   用了会在结果里标记 `experimental=True`，便于审计追溯。
+2. **FOCE（Laplace）口径仍是实验性的**（`laplace=True`）。2026-10-25 修正了目标函数的口径错误
+   （旧版把 G²·ω 加进观测方差，同时又保留 η²/ω 的先验惩罚，等于把随机效应边缘化一次、
+   又当固定效应罚一次）。修正后同一恢复性研究：偏差 +0.77%、RMSE 10.3%、96% 落在 ±20% 内，
+   与 FO 相当。但它**仍未与任何参考实现（NONMEM / nlmixr2）对照**，所以默认**拒绝**使用，
+   必须显式传 `allow_experimental_foce=True`，结果会标记 `experimental=True` 便于审计追溯。
 3. **没有 Python 参考实现可降级**：NLME 的数值实现只有 C++ 一份。内核缺失时直接报错，
    不假装能算（这与 NCA 不同，NCA 有参考实现兜底）。
 """
@@ -51,8 +53,8 @@ KERNEL_NOTE = ("数值计算走 C++20 内核（engines/core/build/pmx_core）" i
                else "未找到 C++ 内核；NLME 无 Python 参考实现，无法计算（构建：python engines/core/build.py）")
 
 FO_RECOVERY_NOTE = "FO 偏差 +1.00% / RMSE 10.3% / ±20% 内 96%（100 次重复、20 个体、σ=10%）"
-FOCE_UNVALIDATED_NOTE = ("FOCE 偏差 +5.45% / RMSE 13.6%，且未与 NONMEM/nlmixr2 对照；"
-                         "仅作实验用途，需显式开启")
+FOCE_UNVALIDATED_NOTE = ("FOCE（Laplace）偏差 +0.77% / RMSE 10.3% / ±20% 内 96%"
+                         "（100 次重复），但与 FO 相当且未与 NONMEM/nlmixr2 对照；仅作实验用途")
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ def fit_cl(subjects: Sequence[dict[str, Any]], config: NlmeConfig, *,
     config.validate()
     if laplace and not allow_experimental_foce:
         raise PermissionError(
-            "FOCE 口径未经参考实现对照（偏差 +5.45%），默认拒绝执行。"
+            "FOCE（Laplace）口径尚未与外部参考实现对照，默认拒绝执行。"
             "如确需实验，请显式传 allow_experimental_foce=True，结果会被标记为实验性。")
     if not subjects:
         raise ValueError("没有受试者数据")
@@ -347,7 +349,7 @@ def fit_clvka(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
     config.validate()
     if laplace and not allow_experimental_foce:
         raise PermissionError(
-            "FOCE 口径未经参考实现对照（偏差 +5.45%），默认拒绝执行。"
+            "FOCE（Laplace）口径尚未与外部参考实现对照，默认拒绝执行。"
             "如确需实验，请显式传 allow_experimental_foce=True，结果会被标记为实验性。")
     if not subjects:
         raise ValueError("没有受试者数据")

@@ -101,7 +101,7 @@ def npde(subjects: Sequence[dict[str, Any]], config: NlmeMultiConfig, *,
     config.validate()
     if laplace and not allow_experimental_foce:
         raise PermissionError(
-            "FOCE 口径未经参考实现对照，默认拒绝执行。"
+            "FOCE（Laplace）口径尚未与外部参考实现对照，默认拒绝执行。"
             "如确需实验，请显式传 allow_experimental_foce=True。")
     if not subjects:
         raise ValueError("没有受试者数据")
