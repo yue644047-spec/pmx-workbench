@@ -732,6 +732,34 @@ def create_app() -> FastAPI:
         config = NcaConfig(**{k: v for k, v in body.get('config', {}).items() if k in NcaConfig.__dataclass_fields__})
         return {'data': service.run_nca(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=rows, config=config, actor=p.user_id, dataset_version=int(body.get('dataset_version', 1)), task_id=body.get('task_id', ''), engine_ref=body.get('engine_ref', ''), trace_id=p.trace_id)}
 
+    @app.post(f'/api/{API_VERSION}/ana/pd/fit')
+    def fit_pd_endpoint(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''PK-PD 直接效应拟合：E = E0 ± Emax·C^n/(EC50^n + C^n)。
+
+        浓度用实测值，不做 PK 模型预测；不估个体间变异。参数估不出来时给提示，不硬报。
+        '''
+
+        from ..ana.pd import PdConfig, fit_pd
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        concentrations = body.get('concentrations') or []
+        effects = body.get('effects') or []
+        if len(concentrations) < 4 or len(effects) != len(concentrations):
+            raise BusinessRule('浓度与效应需要等长，且至少 4 个点')
+        try:
+            config = PdConfig(**{k: v for k, v in (body.get('config') or {}).items()
+                                 if k in PdConfig.__dataclass_fields__})
+            fit = fit_pd(concentrations, effects, config=config)
+        except TypeError as exc:
+            raise PlatformError(f'配置字段不合法：{exc}') from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'model': fit.model, 'e0': fit.e0, 'emax': fit.emax,
+                         'ec50': fit.ec50, 'hill': fit.hill, 'r2': fit.r2,
+                         'rmse': fit.rmse, 'n': fit.n, 'converged': fit.converged,
+                         'notes': fit.notes}}
+
     @app.post(f'/api/{API_VERSION}/ana/be/analyse')
     def analyse_be(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
         '''生物等效性统计：对数尺度、90% 置信区间、TOST。
