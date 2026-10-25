@@ -104,6 +104,61 @@ def test_多个指标逐个判定():
     assert len(result.metrics) == 2
 
 
+def test_方差分析版能剥离周期效应():
+    """构造：真实处理效应 0.95，周期效应 1.10。
+
+    成对均值法（不看序列）会被周期效应带偏；方差分析版应该把处理效应还原成 0.95。
+    """
+    theta, period = math.log(0.95), math.log(1.10)
+    sequences = ["TR", "TR", "TR", "RT", "RT", "RT"]
+    ratios = [theta + period if s == "TR" else theta - period for s in sequences]
+    test = [10.0 * math.exp(r) for r in ratios]
+    ref = [10.0] * len(ratios)
+    result = analyse({"AUC": (test, ref)}, config=BeConfig(design="crossover_anova"),
+                     sequences={"AUC": sequences})
+    metric = result.metrics[0]
+    assert metric.ratio == pytest.approx(0.95, rel=1e-9)
+    assert metric.period_ratio == pytest.approx(1.10, rel=1e-9)
+    assert metric.residual_df == len(sequences) - 2
+
+
+def test_方差分析版区间可手算复算():
+    sequences = ["TR", "TR", "RT", "RT", "TR", "RT"]
+    test = [10.2, 9.4, 10.6, 9.1, 11.0, 8.8]
+    ref = [10.0, 10.1, 9.9, 9.8, 10.0, 9.2]
+    result = analyse({"AUC": (test, ref)}, config=BeConfig(design="crossover_anova"),
+                     sequences={"AUC": sequences})
+    metric = result.metrics[0]
+
+    diffs = [math.log(a) - math.log(b) for a, b in zip(test, ref)]
+    tr = [d for d, s in zip(diffs, sequences) if s == "TR"]
+    rt = [d for d, s in zip(diffs, sequences) if s == "RT"]
+    n1, n2 = len(tr), len(rt)
+    df = n1 + n2 - 2
+    pooled = ((n1 - 1) * statistics.variance(tr) + (n2 - 1) * statistics.variance(rt)) / df
+    theta = (statistics.mean(tr) + statistics.mean(rt)) / 2
+    se = math.sqrt(pooled * (1 / n1 + 1 / n2) / 4)
+    critical = t_quantile(0.95, df)
+    assert metric.ratio == pytest.approx(math.exp(theta))
+    assert metric.ci[0] == pytest.approx(math.exp(theta - critical * se), rel=1e-9)
+    assert metric.ci[1] == pytest.approx(math.exp(theta + critical * se), rel=1e-9)
+
+
+def test_方差分析版需要合法序列标记():
+    body = {"AUC": ([10.0, 10.1, 10.2, 9.9, 10.3, 9.8], [10.0] * 6)}
+    with pytest.raises(ValueError):
+        analyse(body, config=BeConfig(design="crossover_anova"))
+    with pytest.raises(ValueError):
+        analyse(body, config=BeConfig(design="crossover_anova"),
+                sequences={"AUC": ["TR"] * 6})
+    with pytest.raises(ValueError):
+        analyse(body, config=BeConfig(design="crossover_anova"),
+                sequences={"AUC": ["XX", "TR", "RT", "TR", "RT", "TR"]})
+    with pytest.raises(ValueError):
+        analyse(body, config=BeConfig(design="crossover_anova"),
+                sequences={"AUC": ["TR", "TR", "TR", "RT", "RT"]})
+
+
 def test_非正数与长度不一致被拒绝():
     with pytest.raises(ValueError):
         analyse({"AUC": ([10.0, 0.0, 9.0], [10.0, 10.0, 10.0])})

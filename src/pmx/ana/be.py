@@ -117,14 +117,14 @@ def t_quantile(p: float, df: float) -> float:
 
 @dataclass
 class BeConfig:
-    design: str = "crossover"        # "crossover" | "parallel"
+    design: str = "crossover"        # "crossover" | "crossover_anova" | "parallel"
     alpha: float = 0.10              # 90% 置信区间
     lower: float = T_LOWER
     upper: float = T_UPPER
 
     def validate(self) -> None:
-        if self.design not in ("crossover", "parallel"):
-            raise ValueError("design 只能是 crossover 或 parallel")
+        if self.design not in ("crossover", "crossover_anova", "parallel"):
+            raise ValueError("design 只能是 crossover、crossover_anova 或 parallel")
         if not 0.0 < self.alpha < 1.0:
             raise ValueError("alpha 必须在 0 与 1 之间")
         if not 0.0 < self.lower < 1.0 < self.upper:
@@ -140,6 +140,8 @@ class BeMetric:
     tost_p: float
     equivalent: bool
     warnings: list[str] = field(default_factory=list)
+    period_ratio: float | None = None      # 仅方差分析版：第 2 周期相对第 1 周期的效应
+    residual_df: float | None = None
 
 
 @dataclass
@@ -238,8 +240,70 @@ def _parallel(name: str, test: Sequence[float], reference: Sequence[float],
                     equivalent=equivalent, warnings=warnings)
 
 
+def _anova(name: str, test: Sequence[float], reference: Sequence[float],
+           sequences: Sequence[str], config: BeConfig) -> BeMetric:
+    """2×2 交叉的方差分析版：把周期效应从处理效应里剥出来。
+
+    每人算 d = ln(试验) − ln(参照)。测试在 1 周期的人，d 里混的是 +周期效应；
+    测试在 2 周期的人混的是 −周期效应。所以：
+      处理效应 θ = (mean(TR) + mean(RT)) / 2
+      周期效应 π = (mean(TR) − mean(RT)) / 2
+    残差方差用两序列的合并方差，自由度 n − 2（每序列至少 2 人）。
+    """
+    test_values = _positive(test, f"{name} 试验组")
+    ref_values = _positive(reference, f"{name} 参照组")
+    if len(test_values) != len(ref_values):
+        raise ValueError(f"{name} 的试验组与参照组人数不一致")
+    if len(sequences) != len(test_values):
+        raise ValueError(f"{name} 的序列标记数量与人数不一致")
+    differences = [math.log(a) - math.log(b) for a, b in zip(test_values, ref_values)]
+    groups: dict[str, list[float]] = {"TR": [], "RT": []}
+    for difference, label in zip(differences, sequences):
+        key = str(label).strip().upper()
+        if key not in groups:
+            raise ValueError(f"{name} 的序列标记只能是 TR 或 RT：{label}")
+        groups[key].append(difference)
+    if len(groups["TR"]) < 2 or len(groups["RT"]) < 2:
+        raise ValueError(f"{name} 两个序列各自至少需要 2 人（方差分析版要估残差）")
+
+    n1, n2 = len(groups["TR"]), len(groups["RT"])
+    n = n1 + n2
+    df = n - 2
+
+    def mean(values: Sequence[float]) -> float:
+        return sum(values) / len(values)
+
+    def variance(values: Sequence[float]) -> float:
+        center = mean(values)
+        return sum((value - center) ** 2 for value in values) / (len(values) - 1)
+
+    pooled = ((n1 - 1) * variance(groups["TR"]) + (n2 - 1) * variance(groups["RT"])) / df
+    theta = (mean(groups["TR"]) + mean(groups["RT"])) / 2.0
+    period = (mean(groups["TR"]) - mean(groups["RT"])) / 2.0
+    se = math.sqrt(pooled * (1.0 / n1 + 1.0 / n2) / 4.0)
+    ratio = math.exp(theta)
+    warnings: list[str] = []
+    if se == 0.0:
+        ci = (ratio, ratio)
+        tost_p = 0.0 if config.lower <= ratio <= config.upper else 1.0
+        warnings.append("残差方差为 0，区间退化成一个点")
+    else:
+        critical = t_quantile(1.0 - config.alpha / 2.0, df)
+        ci = (math.exp(theta - critical * se), math.exp(theta + critical * se))
+        p_lower = 1.0 - t_cdf((theta - math.log(config.lower)) / se, df)
+        p_upper = t_cdf((theta - math.log(config.upper)) / se, df)
+        tost_p = min(max(max(p_lower, p_upper), 0.0), 1.0)
+    if n < 6:
+        warnings.append(f"两序列合计只有 {n} 人：区间会很宽")
+    equivalent = ci[0] >= config.lower and ci[1] <= config.upper
+    return BeMetric(name=name, n=n, ratio=ratio, ci=ci, tost_p=tost_p,
+                    equivalent=equivalent, warnings=warnings,
+                    period_ratio=math.exp(period), residual_df=df)
+
+
 def analyse(metrics: dict[str, tuple[Sequence[float], Sequence[float]]], *,
-            config: BeConfig | None = None) -> BeResult:
+            config: BeConfig | None = None,
+            sequences: dict[str, Sequence[str]] | None = None) -> BeResult:
     """`metrics` 形如 `{"AUC": (试验组, 参照组), "Cmax": (...)}`。"""
     settings = config or BeConfig()
     settings.validate()
@@ -249,9 +313,16 @@ def analyse(metrics: dict[str, tuple[Sequence[float], Sequence[float]]], *,
     for name, (test, reference) in metrics.items():
         if settings.design == "crossover":
             results.append(_paired(name, test, reference, settings))
+        elif settings.design == "crossover_anova":
+            if not sequences or name not in sequences:
+                raise ValueError(f"方差分析版需要 {name} 的 sequences（TR/RT 序列标记）")
+            results.append(_anova(name, test, reference, sequences[name], settings))
         else:
             results.append(_parallel(name, test, reference, settings))
-    notes = [f"设计：{'2×2 交叉（成对）' if settings.design == 'crossover' else '平行（两组独立）'}；"
+    design_text = {'crossover': '2×2 交叉（成对）',
+                   'crossover_anova': '2×2 交叉（方差分析：剥离周期效应）',
+                   'parallel': '平行（两组独立）'}[settings.design]
+    notes = [f"设计：{design_text}；"
              f"{100 * (1 - settings.alpha):.0f}% 置信区间；"
              f"等效限 {settings.lower * 100:.2f}%–{settings.upper * 100:.2f}%"]
     notes.append("未检验序列/周期效应；缺失配对直接丢弃")

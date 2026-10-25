@@ -6,6 +6,8 @@ from __future__ import annotations
 import math
 import random
 
+import pytest
+
 from pmx.api.app import API_VERSION
 
 BASE = f"/api/{API_VERSION}"
@@ -53,6 +55,33 @@ def test_可以指定平行设计(client):
                            json=body)
     assert response.status_code == 200, response.text
     assert response.json()["data"]["design"] == "parallel"
+
+
+def test_方差分析版接收序列标记(client):
+    import math
+    theta, period = math.log(0.95), math.log(1.10)
+    sequences = ["TR", "TR", "TR", "RT", "RT", "RT"]
+    test = [10.0 * math.exp(theta + period if s == "TR" else theta - period)
+            for s in sequences]
+    body = {"metrics": {"AUC": {"test": test, "reference": [10.0] * 6}},
+            "sequences": {"AUC": sequences},
+            "config": {"design": "crossover_anova"}}
+    response = client.post(f"{BASE}/ana/be/analyse", headers={"X-User-Id": "admin"},
+                           json=body)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    metric = data["metrics"][0]
+    assert metric["ratio"] == pytest.approx(0.95, rel=1e-9)
+    assert metric["period_ratio"] == pytest.approx(1.10, rel=1e-9)
+    assert metric["residual_df"] == 4
+
+
+def test_方差分析版缺序列时给业务提示(client):
+    body = {"metrics": {"AUC": {"test": [10.0, 10.1, 9.9, 10.2], "reference": [10.0] * 4}},
+            "config": {"design": "crossover_anova"}}
+    response = client.post(f"{BASE}/ana/be/analyse", headers={"X-User-Id": "admin"},
+                           json=body)
+    assert response.status_code == 409
 
 
 def test_缺指标或结构不对时给业务提示(client):

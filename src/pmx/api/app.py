@@ -752,10 +752,13 @@ def create_app() -> FastAPI:
             if not isinstance(item, dict) or 'test' not in item or 'reference' not in item:
                 raise BusinessRule(f'指标 {name} 需要 test 与 reference 两个数组')
             metrics[str(name)] = (item['test'], item['reference'])
+        sequences = body.get('sequences') or None
+        if sequences is not None and not isinstance(sequences, dict):
+            raise BusinessRule('sequences 必须是 {指标名: 序列数组} 的对象')
         try:
             config = BeConfig(**{k: v for k, v in (body.get('config') or {}).items()
                                  if k in BeConfig.__dataclass_fields__})
-            result = analyse(metrics, config=config)
+            result = analyse(metrics, config=config, sequences=sequences)
         except TypeError as exc:
             raise PlatformError(f'配置字段不合法：{exc}') from exc
         except ValueError as exc:
@@ -768,6 +771,8 @@ def create_app() -> FastAPI:
             'metrics': [{'name': item.name, 'n': item.n, 'ratio': item.ratio,
                          'ci': list(item.ci), 'tost_p': item.tost_p,
                          'equivalent': item.equivalent,
+                         'period_ratio': item.period_ratio,
+                         'residual_df': item.residual_df,
                          'warnings': item.warnings} for item in result.metrics],
             'notes': result.notes}}
 
