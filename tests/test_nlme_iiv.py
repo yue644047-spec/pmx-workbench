@@ -97,3 +97,47 @@ def test_非法配置被拒绝():
         NlmeIivConfig(dose=-1.0).validate()
     with pytest.raises(ValueError):
         NlmeIivConfig(dose=300.0, sigma_prop=0.0, sigma_add=0.0).validate()
+
+
+def test_数据充足时不给不可辨识提示():
+    fit = fit_clvka_iiv(_simulate(), NlmeIivConfig(dose=300.0, omega_cl=0.09,
+                                                   omega_v=0.04, omega_ka=0.0225,
+                                                   init_cl=3.0, init_v=30.0, init_ka=1.5))
+    assert not any("不可辨识" in note for note in fit.notes)
+
+
+def test_茶碱真实数据上会提示Ka不可辨识():
+    """真实数据是最好的反例：打开 V/Ka 随机效应后 Ka 从 2.07 掉到 1.41。"""
+    import csv
+    import statistics
+
+    root = Path(__file__).resolve().parents[1]
+    rows = [row for row in csv.DictReader(
+        open(root / "docs/验证数据/theophylline.csv", encoding="utf-8"))
+        if abs(float(row["Time"])) > 1e-9]
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        subject = grouped.setdefault(row["Subject"], {
+            "times": [], "obs": [], "route": "oral",
+            "dose": float(row["Dose"]) * float(row["Wt"])})
+        subject["times"].append(float(row["Time"]))
+        subject["obs"].append(float(row["conc"]))
+    subjects = list(grouped.values())
+    fit = fit_clvka_iiv(subjects, NlmeIivConfig(
+        dose=statistics.mean(item["dose"] for item in subjects), omega_cl=0.1,
+        omega_v=0.05, omega_ka=0.05, init_cl=2.7, init_v=33.0, init_ka=1.5))
+    assert any("不可辨识" in note for note in fit.notes), fit.notes
+
+
+def test_注册表支持iiv分支():
+    from pmx.engine.contracts import TaskSpec
+    from pmx.engine.registry import default_registry
+
+    result = default_registry().dispatch(TaskSpec(
+        task_id="iiv", task_type="NLME", engine_ref="nlme@1.0.0", dataset_ref="adhoc",
+        params={"fit": "clvka_iiv", "subjects": _simulate(8),
+                "config": {"dose": 300.0, "route": "oral", "omega_cl": 0.09,
+                            "omega_v": 0.04, "omega_ka": 0.0225,
+                            "init_cl": 3.0, "init_v": 30.0, "init_ka": 1.5}}))
+    assert result.status == "成功"
+    assert {"cl", "v", "ka"} <= set(result.parameters)

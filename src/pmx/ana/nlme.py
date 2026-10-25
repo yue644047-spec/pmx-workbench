@@ -410,6 +410,30 @@ def fit_clvka_iiv(subjects: Sequence[dict[str, Any]], config: NlmeIivConfig, *,
     notes = [FO_RECOVERY_NOTE if not laplace else FOCE_UNVALIDATED_NOTE]
     notes.append("三维个体间变异为新增能力：已用已知真值的模拟数据校验恢复，"
                  "但尚未与 NONMEM/nlmixr2 对照")
+    # 加随机效应不是「总是更好」：茶碱数据集（12 人、每人约 10 点）上，
+    # 打开 V/Ka 随机效应后 Ka 由 2.07 掉到 1.41（单维模型 2.07，外部参考 2.05）。
+    # 所以用「与单维模型的对比」判断可辨识性，而不是靠数据量猜。
+    try:
+        from dataclasses import fields as _fields
+        baseline_config = NlmeMultiConfig(
+            **{name: getattr(config, name) for name in
+               (field.name for field in _fields(NlmeMultiConfig))
+               if hasattr(config, name)})
+        baseline = fit_clvka(prepared, baseline_config)
+        shifts = {}
+        for name, iiv_value, base_value in (("CL", result["cl"], baseline.cl),
+                                            ("V", result["v"], baseline.v),
+                                            ("Ka", result["ka"], baseline.ka)):
+            if base_value:
+                shifts[name] = abs(iiv_value - base_value) / abs(base_value)
+        worst = max(shifts, key=lambda key: shifts[key]) if shifts else ""
+        if worst and shifts[worst] > 0.25:
+            notes.append(
+                f"V/Ka 的个体间变异可能不可辨识：打开后 {worst} 从 {getattr(baseline, worst.lower()):.3f} "
+                f"变为 {shifts and {'CL': result['cl'], 'V': result['v'], 'Ka': result['ka']}[worst]:.3f}"
+                f"（变动 {100 * shifts[worst]:.0f}%，超过 25%）：建议先与单维模型对比再决定")
+    except Exception as exc:                       # noqa: BLE001 对比失败不影响主结果
+        notes.append(f"未能与单维模型对比（{type(exc).__name__}）：可辨识性需人工判断")
     notes.append("外层为 Nelder-Mead 局部搜索，不保证全局最优；多峰时需换初值复核")
     if not result["all_inner_converged"]:
         notes.append("存在内层未收敛的受试者：个体估计需逐人复核")

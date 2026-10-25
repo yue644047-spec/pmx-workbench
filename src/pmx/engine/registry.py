@@ -130,6 +130,16 @@ def _nlme_handler(task: TaskSpec) -> TaskResult:
     # 两套配置类不通用：fit_cl 用 NlmeConfig（V 固定），fit_clvka 用 NlmeMultiConfig。
     # 论文里常报 CL、V、Ka 三个典型值；只拟合 CL 时那两项对不上，
     # 所以按 fit 参数选择是否一并估 V 与 Ka（默认仍是原来的单参数口径）。
+    if params.get("fit") == "clvka_iiv":
+        from ..ana.nlme import NlmeIivConfig, fit_clvka_iiv
+
+        iiv = fit_clvka_iiv(params.get("subjects", []),
+                            NlmeIivConfig(**params.get("config", {})),
+                            laplace=bool(params.get("laplace", False)),
+                            allow_experimental_foce=bool(params.get("allow_experimental_foce", False)))
+        return _result(task, {"cl": iiv.cl, "v": iiv.v, "ka": iiv.ka,
+                              "ofv": iiv.ofv, "converged": iiv.converged,
+                              "experimental": False, "notes": iiv.notes})
     if params.get("fit") == "clvka":
         multi_config = NlmeMultiConfig(**params.get("config", {}))
         multi = fit_clvka(params.get("subjects", []), multi_config,
