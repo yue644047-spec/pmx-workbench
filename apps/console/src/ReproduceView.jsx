@@ -14,6 +14,30 @@ export default function ReproduceView({ projectId }) {
   const [mode, setMode] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [auto, setAuto] = useState(null);
+
+  // 一键复现：把正文里的浓度表自己认出来，跑引擎、对齐指标、给结论或缺口。
+  // 停下来时把 next_actions 原样显示，不替用户猜下一步。
+  const runAuto = async () => {
+    setBusy(true);
+    setError(null);
+    setAuto(null);
+    setMode("一键复现");
+    try {
+      const res = await fetch("/api/v1/ai/reproduce/auto", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ text, project_id: projectId }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
+      setAuto(body.data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const run = async (useLlm) => {
     setBusy(true);
@@ -48,6 +72,9 @@ export default function ReproduceView({ projectId }) {
         <TextArea id="paper-text" labelText="论文文本（摘要或方法部分）" rows={6} value={text}
                   onChange={(event) => setText(event.target.value)} />
         <div className="pmx-actions">
+          <Button size="sm" kind="primary" disabled={busy} onClick={runAuto}>
+            一键复现
+          </Button>
           <Button size="sm" disabled={busy} onClick={() => run(false)}>规则抽取</Button>
           <Button size="sm" kind="secondary" disabled={busy} onClick={() => run(true)}>
             LLM 增强抽取
@@ -105,6 +132,45 @@ export default function ReproduceView({ projectId }) {
             </div>
           </section>
         </div>
+      )}
+
+      {auto && (
+        <section className="pmx-section">
+          <h2>一键复现：结论与缺口</h2>
+          <div className="pmx-stack">
+            <div>
+              <Tag type={auto.status === "done" ? "green" : (auto.status === "blocked" ? "yellow" : "red")}
+                   size="sm">
+                {auto.status === "done" ? "已复现" : (auto.status === "blocked" ? "停在半路" : "未复现")}
+              </Tag>
+              <span className="pmx-mono"> {auto.summary}</span>
+            </div>
+            <p className="pmx-muted">
+              从正文认到 {auto.data?.tables_used ?? 0} 张表、{auto.data?.rows ?? 0} 行数据
+              {auto.data?.dose ? `，剂量按 ${auto.data.dose} mg 处理` : "，报告里没写剂量"}。
+              引擎只会用你自己给的数据，不会去网上抓。
+            </p>
+            {auto.reproduction?.computed && (
+              <dl className="pmx-kv">
+                {Object.entries(auto.reproduction.computed).map(([name, value]) => (
+                  <React.Fragment key={name}>
+                    <dt>{name}</dt>
+                    <dd className="pmx-mono">
+                      {Number(value).toFixed(4)}
+                      {auto.reproduction.deviations?.[name] !== undefined
+                        && `（与报告差 ${(100 * auto.reproduction.deviations[name]).toFixed(1)}%）`}
+                    </dd>
+                  </React.Fragment>
+                ))}
+              </dl>
+            )}
+            {auto.next_actions?.length > 0 && (
+              <ul className="pmx-list">
+                {auto.next_actions.map((action) => <li key={action}>{action}</li>)}
+              </ul>
+            )}
+          </div>
+        </section>
       )}
     </>
   );

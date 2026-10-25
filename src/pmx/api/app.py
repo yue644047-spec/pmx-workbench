@@ -2471,6 +2471,41 @@ def create_app() -> FastAPI:
             raise BusinessRule(str(exc)) from exc
         return {'data': outcome}
 
+    @app.post(f'/api/{API_VERSION}/ai/reproduce/auto')
+    def reproduce_auto(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''一份报告进，剩下的自动跑：抽字段 → 认表取数 → 调引擎 → 比对 → 结论与缺口。
+
+        与 `/ai/reproduce/run` 的区别：那边要调用方先把 rows 准备好，这边连表都自己认。
+        认不出来就停在「数据」这一步并说明还差什么，不硬凑结果。
+        '''
+
+        import base64
+        from ..ai.auto import auto_reproduce, summarise
+        from ..ai.pdf import PdfExtractionError, extract_text
+        from ..engine.registry import default_registry
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        text = str(body.get('text') or '')
+        if body.get('content_base64'):
+            try:
+                raw = base64.b64decode(body['content_base64'])
+                text = extract_text(raw)
+            except (PdfExtractionError, ValueError) as exc:
+                raise BusinessRule(f'PDF 抽取失败：{exc}') from exc
+        if not text.strip():
+            raise BusinessRule('缺少报告文本：给 text 或 content_base64')
+        try:
+            outcome = auto_reproduce(text=text, registry=default_registry(),
+                                     project_id=p.user_id,
+                                     engine_ref=body.get('engine_ref', 'nca@1.0.0'),
+                                     dataset_ref=body.get('dataset_ref', ''),
+                                     tolerance=float(body.get('tolerance', 0.1)),
+                                     seed=body.get('seed'))
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {**outcome, 'summary': summarise(outcome)}}
+
     @app.get(f'/api/{API_VERSION}/system/database')
     def system_database(session=Depends(session_dep), p: Principal=Depends(principal)):
         '''运行环境：数据库后端信息（**脱敏，不含凭据**）。

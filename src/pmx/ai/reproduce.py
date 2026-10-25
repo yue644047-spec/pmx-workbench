@@ -362,7 +362,8 @@ def align_metrics(reported: dict[str, float],
 def run_reproduction(*, text: str, rows: list[dict[str, Any]], engine_ref: str,
                      registry: Any, project_id: str, dataset_ref: str = "",
                      dataset_hash: str = "", seed: int | None = None,
-                     tolerance: float = 0.10) -> dict[str, Any]:
+                     tolerance: float = 0.10, dose: float = 100.0,
+                     route: str = "IV") -> dict[str, Any]:
     """一条龙：抽取论文 → 调度引擎 → 对齐指标 → 比对 → 返回可追溯记录。
 
     刻意不做的两件事：
@@ -376,7 +377,7 @@ def run_reproduction(*, text: str, rows: list[dict[str, Any]], engine_ref: str,
     task = TaskSpec(task_id=f"repro-{abs(hash((engine_ref, dataset_ref))) % 10**8}",
                     task_type="NCA", engine_ref=engine_ref,
                     dataset_ref=dataset_ref or "adhoc",
-                    params={"rows": rows, "config": {"dose": 100.0, "route": "IV",
+                    params={"rows": rows, "config": {"dose": dose, "route": route,
                                                      "dose_times": [0.0]}},
                     seed=seed)
     try:
