@@ -732,6 +732,34 @@ def create_app() -> FastAPI:
         config = NcaConfig(**{k: v for k, v in body.get('config', {}).items() if k in NcaConfig.__dataclass_fields__})
         return {'data': service.run_nca(project_id=body['project_id'], dataset_code=body['dataset_code'], rows=rows, config=config, actor=p.user_id, dataset_version=int(body.get('dataset_version', 1)), task_id=body.get('task_id', ''), engine_ref=body.get('engine_ref', ''), trace_id=p.trace_id)}
 
+    @app.post(f'/api/{API_VERSION}/ana/pd/population')
+    def fit_pd_population(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''群体 PK-PD（两阶段法）：逐人拟合后汇总中位数与个体间变异。
+
+        不是混合效应模型：个体估计没有收缩，结果里会写明这一点。
+        '''
+
+        from ..ana.pd import PdConfig
+        from ..ana.pd_population import fit_population_pd
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        subjects = body.get('subjects') or []
+        try:
+            config = PdConfig(**{k: v for k, v in (body.get('config') or {}).items()
+                                 if k in PdConfig.__dataclass_fields__})
+            result = fit_population_pd(subjects, config=config)
+        except TypeError as exc:
+            raise PlatformError(f'配置字段不合法：{exc}') from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {'n_subjects': result.n_subjects, 'n_used': result.n_used,
+                         'model': result.model, 'params': result.params,
+                         'between_subject_cv': result.between_subject_cv,
+                         'per_subject': result.per_subject,
+                         'failures': result.failures,
+                         'notes': result.notes}}
+
     @app.post(f'/api/{API_VERSION}/ana/pd/fit')
     def fit_pd_endpoint(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
         '''PK-PD 直接效应拟合：E = E0 ± Emax·C^n/(EC50^n + C^n)。
