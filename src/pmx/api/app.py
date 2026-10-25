@@ -1960,6 +1960,45 @@ def create_app() -> FastAPI:
                             'direction': item.direction} for item in result.candidates],
             'skipped': result.skipped, 'notes': result.notes}}
 
+    @app.post(f'/api/{API_VERSION}/ana/nlme/npde')
+    def nlme_npde(body: dict, session=Depends(session_dep), p: Principal=Depends(principal)):
+        '''NPDE：按模拟分布给每个观测点打分（含个体内去相关）。
+
+        与 CWRES 的区别：CWRES 走线性化近似，NPDE 直接比模拟分布；
+        代价是要模拟很多次，所以次数上限写在这里（与诊断端点的做法一致）。
+        '''
+
+        from ..ana.nlme import NlmeMultiConfig
+        from ..ana.nlme_npde import npde as compute_npde
+
+        gov = GovernanceService(session)
+        gov.check(user_id=p.user_id, capability='ana.nca.run', trace_id=p.trace_id)
+        subjects = body.get('subjects', [])
+        try:
+            config = NlmeMultiConfig(**body.get('config', {}))
+        except TypeError as exc:
+            raise PlatformError(f'拟合配置字段不合法：{exc}') from exc
+        n_sim = max(50, min(int(body.get('n_sim', 200)), 2000))
+        try:
+            result = compute_npde(subjects, config, n_sim=n_sim,
+                                  seed=int(body.get('seed', 20261025)),
+                                  laplace=bool(body.get('laplace', False)),
+                                  allow_experimental_foce=bool(body.get('allow_experimental_foce', False)))
+        except PermissionError as exc:
+            raise BusinessRule(str(exc)) from exc
+        except ValueError as exc:
+            raise BusinessRule(str(exc)) from exc
+        return {'data': {
+            'mean': result.mean, 'variance': result.variance,
+            'n_obs': result.n_obs, 'n_subjects': result.n_subjects,
+            'n_sim': result.n_sim, 'outliers': result.outliers,
+            'within_subject_correlation': result.within_subject_correlation,
+            'points': [{'subject': item.subject, 'time': item.time, 'obs': item.obs,
+                        'pred': item.pred, 'pd': item.pd, 'npde': item.npde}
+                       for item in result.points[:2000]],
+            'truncated': len(result.points) > 2000,
+            'notes': result.notes}}
+
     @app.get(f'/api/{API_VERSION}/gov/quality/overview')
     def quality_overview(project_id: str=Query(...), session=Depends(session_dep),
                          p: Principal=Depends(principal)):
