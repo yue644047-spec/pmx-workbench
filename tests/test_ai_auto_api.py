@@ -33,6 +33,7 @@ def test_给文本就能一键跑完(client):
     assert data["data"]["rows"] == 8
     assert data["summary"]
     assert data["reproduction"]["computed"]["auc_inf"] > 0
+    assert "# 论文复现记录" in data["record_markdown"]
 
 
 def test_没有文本时给业务错误(client):

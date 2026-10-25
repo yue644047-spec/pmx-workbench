@@ -2504,7 +2504,10 @@ def create_app() -> FastAPI:
                                      seed=body.get('seed'))
         except ValueError as exc:
             raise BusinessRule(str(exc)) from exc
-        return {'data': {**outcome, 'summary': summarise(outcome)}}
+        from ..ai.reproduce_record import record_reproduction, to_markdown
+        record_reproduction(gov.audit, outcome, actor=p.user_id, trace_id=p.trace_id)
+        return {'data': {**outcome, 'summary': summarise(outcome),
+                         'record_markdown': to_markdown(outcome)}}
 
     @app.get(f'/api/{API_VERSION}/system/database')
     def system_database(session=Depends(session_dep), p: Principal=Depends(principal)):

@@ -169,6 +169,27 @@ export default function ReproduceView({ projectId }) {
                 {auto.next_actions.map((action) => <li key={action}>{action}</li>)}
               </ul>
             )}
+            {auto.record_markdown && (
+              <div className="pmx-actions">
+                <Button
+                  size="sm"
+                  kind="tertiary"
+                  onClick={() => {
+                    // 记录就是记录：导出原始 Markdown，不改写、不裁掉「还差什么」
+                    const blob = new Blob([auto.record_markdown],
+                                          { type: "text/markdown;charset=utf-8" });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = `论文复现记录-${new Date().toISOString().slice(0, 10)}.md`;
+                    link.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                >
+                  导出复现记录
+                </Button>
+              </div>
+            )}
           </div>
         </section>
       )}
