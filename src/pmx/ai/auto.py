@@ -15,8 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .reproduce import extract_paper, run_reproduction
+from .reproduce import (PaperRecord, align_metrics, compare_and_record,
+                        extract_paper, in_aligned, run_reproduction)
 from .tables import TableRows, extract_dose, extract_rows
+
+# 出现这些词就按群体分析处理；否则当普通 NCA 复现
+POPULATION_HINTS = ("population pk", "population pharmacokinetic", "群体药动学",
+                    "群体药代", "nlme", "nonlinear mixed", "混合效应", "foce", "saem")
 
 
 @dataclass
@@ -74,11 +79,20 @@ def auto_reproduce(*, text: str, registry: Any, project_id: str,
     else:
         notes = [f"剂量按 {dose:g} mg 处理（来自报告文本或数据表）"]
 
-    outcome = run_reproduction(text=text, rows=table.rows, engine_ref=engine_ref,
-                               registry=registry, project_id=project_id,
-                               dataset_ref=dataset_ref or "报告内嵌表",
-                               dataset_hash="", seed=seed, tolerance=tolerance,
-                               dose=dose or 100.0, route="oral")
+    subjects = _group_subjects(table.rows)
+    population = _looks_population(text) and len(subjects) >= 2 and len(table.rows) >= 6
+    if population:
+        outcome = _run_nlme(text=text, rows=table.rows, subjects=subjects,
+                            registry=registry, dataset_ref=dataset_ref or "报告内嵌表",
+                            tolerance=tolerance, seed=seed, dose=dose)
+        mode = "nlme"
+    else:
+        outcome = run_reproduction(text=text, rows=table.rows, engine_ref=engine_ref,
+                                   registry=registry, project_id=project_id,
+                                   dataset_ref=dataset_ref or "报告内嵌表",
+                                   dataset_hash="", seed=seed, tolerance=tolerance,
+                                   dose=dose or 100.0, route="oral")
+        mode = "nca"
     status = "done" if outcome.get("reproduced") else "not_reproduced"
     reasons = list(outcome.get("reasons") or [])
     next_actions = []
@@ -94,7 +108,8 @@ def auto_reproduce(*, text: str, registry: Any, project_id: str,
         status=status, stage="compare", paper=paper_dict,
         data={"rows": len(table.rows), "tables_used": table.tables_used,
               "tables_seen": table.tables_seen, "skipped_rows": table.skipped_rows,
-              "dose": dose, "notes": table.notes},
+              "dose": dose, "mode": mode, "subjects": len(subjects),
+              "notes": table.notes},
         reproduction=outcome, reasons=reasons, next_actions=next_actions,
         notes=notes).__dict__
 
@@ -118,3 +133,84 @@ def summarise(outcome: dict[str, Any]) -> str:
         worst = max(abs(value) for value in deviations.values())
         detail = f"偏差最大 {100 * worst:.1f}%；" + detail
     return f"未复现：{detail}"
+
+
+def _looks_population(text: str) -> bool:
+    lowered = text.lower()
+    return any(hint in lowered for hint in POPULATION_HINTS)
+
+
+def _group_subjects(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """按受试者把行聚成 NLME 要的形状。缺剂量的人不出现在结果里（调用方会看到人数变少）。"""
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        subject = str(row.get("USUBJID", "")).strip()
+        if not subject:
+            continue
+        entry = grouped.setdefault(subject, {"times": [], "obs": [], "dose": None})
+        entry["times"].append(float(row["TIME"]))
+        entry["obs"].append(float(row["CONC"]))
+        if row.get("DOSE"):
+            entry["dose"] = float(row["DOSE"])
+    return grouped
+
+
+def _run_nlme(*, text: str, rows: list[dict[str, Any]], subjects: dict[str, dict[str, Any]],
+              registry: Any, dataset_ref: str, tolerance: float, seed: int | None,
+              dose: float | None) -> dict[str, Any]:
+    """群体分析路径：抽出的多受试者数据 → 一室口服 NLME → 与报告的 CL/V/Ka 比。"""
+    from ..engine.contracts import TaskSpec
+
+    paper = extract_paper(text)
+    prepared = []
+    for entry in subjects.values():
+        subject_dose = entry["dose"] or dose
+        if not subject_dose:
+            continue
+        prepared.append({"times": entry["times"], "obs": entry["obs"],
+                         "dose": subject_dose, "route": "oral"})
+    if len(prepared) < 2:
+        return {"reproduced": False, "engine_ref": "nlme@1.0.0",
+                "paper": paper.as_dict(), "computed": {}, "deviations": {},
+                "reasons": ["群体拟合至少需要 2 名有剂量的受试者"],
+                "fingerprint": "", "unmatched": [], "tolerance": tolerance}
+
+    task = TaskSpec(task_id="repro-nlme", task_type="NLME", engine_ref="nlme@1.0.0",
+                    dataset_ref=dataset_ref,
+                    params={"fit": "clvka", "subjects": prepared,
+                            "config": {"dose": dose or 100.0, "route": "oral",
+                                       "omega_cl": 0.1, "sigma_prop": 0.15,
+                                       "sigma_add": 0.01,
+                                       "init_cl": 3.0, "init_v": 30.0, "init_ka": 1.5}},
+                    seed=seed)
+    try:
+        result = registry.dispatch(task)
+    except Exception as exc:                    # noqa: BLE001
+        return {"reproduced": False, "engine_ref": "nlme@1.0.0",
+                "paper": paper.as_dict(), "computed": {}, "deviations": {},
+                "reasons": [f"引擎调度失败：{type(exc).__name__}: {exc}"],
+                "fingerprint": "", "unmatched": [], "tolerance": tolerance}
+    if result.status != "成功":
+        return {"reproduced": False, "engine_ref": "nlme@1.0.0",
+                "paper": paper.as_dict(), "computed": {}, "deviations": {},
+                "reasons": [f"群体拟合失败：{result.diagnostics.get('error', '未知')}"],
+                "fingerprint": "", "unmatched": [], "tolerance": tolerance}
+
+    computed = {name: float(value) for name, value in result.parameters.items()
+                if isinstance(value, (int, float)) and name in ("cl", "v", "ka")}
+    aligned, unmatched = align_metrics(paper.reported, computed)
+    aligned_paper = PaperRecord(algorithms=paper.algorithms, reported=aligned,
+                                missing=[m for m in paper.missing if m != "reported_metrics"])
+    record = compare_and_record(paper=aligned_paper, computed=computed,
+                                engine_ref="nlme@1.0.0",
+                                kernel_build=result.diagnostics.get("kernel_build", ""),
+                                dataset_hash="", seed=seed, tolerance=tolerance)
+    if unmatched:
+        record.reasons.append("论文指标未能与引擎产出对齐：" + "、".join(unmatched))
+    return {"reproduced": record.reproduced, "engine_ref": "nlme@1.0.0",
+            "kernel_build": record.kernel_build, "dataset_ref": dataset_ref,
+            "dataset_hash": "", "algorithm": record.algorithm,
+            "computed": record.computed, "reported": in_aligned(aligned),
+            "deviations": record.deviations, "tolerance": tolerance,
+            "reasons": record.reasons, "fingerprint": record.fingerprint,
+            "unmatched": unmatched, "paper": paper.as_dict()}

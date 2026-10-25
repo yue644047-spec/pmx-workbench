@@ -29,6 +29,8 @@ METRIC_RE = re.compile(
     r"\s*(?P<unit>%|h|hr|hours|mg/L|ng/mL|L/h|mL/min)?")
 # 这些"看起来像指标"的字段不是结果指标，必须排除，否则 doi 会被当成 CL 那样的数值
 _NOT_METRICS = {"doi", "url", "pmid", "isbn", "issn", "version", "page", "figure"}
+# 单字母（或两字母但短）的药动学参数是常规写法，别被长度过滤误杀
+_SHORT_METRICS = {"v", "cl", "ka", "t"}
 
 ALGORITHM_HINTS = (
     "非房室分析", "NCA", "非线性混合效应", "NLME", "FOCE", "PBPK", "PBBM", "QSP",
@@ -97,7 +99,7 @@ def extract_paper(text: str) -> PaperRecord:
 
     for match in METRIC_RE.finditer(text):
         name = match.group("name").strip().lower().replace(" ", "_")
-        if len(name) < 2 or name.isdigit() or name in _NOT_METRICS:
+        if (len(name) < 2 and name not in _SHORT_METRICS) or name.isdigit() or name in _NOT_METRICS:
             continue
         try:
             record.reported[name] = float(match.group("value"))
@@ -337,6 +339,7 @@ METRIC_ALIASES = {
     "auc_last": ("auc_last", "auclast"),
     "cmax": ("cmax",),
     "half_life": ("half_life", "t12", "thalf"),
+    "ka": ("ka", "absorption_rate", "ka_absorption"),
 }
 
 

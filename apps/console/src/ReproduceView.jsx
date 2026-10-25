@@ -148,6 +148,9 @@ export default function ReproduceView({ projectId }) {
             <p className="pmx-muted">
               从正文认到 {auto.data?.tables_used ?? 0} 张表、{auto.data?.rows ?? 0} 行数据
               {auto.data?.dose ? `，剂量按 ${auto.data.dose} mg 处理` : "，报告里没写剂量"}。
+              {auto.data?.mode === "nlme"
+                ? `按群体模型（一室口服）拟合了 ${auto.data.subjects} 名受试者。`
+                : "按非房室分析逐人计算。"}
               引擎只会用你自己给的数据，不会去网上抓。
             </p>
             {auto.reproduction?.computed && (

@@ -124,10 +124,23 @@ def _nca_handler(task: TaskSpec) -> TaskResult:
 
 
 def _nlme_handler(task: TaskSpec) -> TaskResult:
-    from ..ana.nlme import NlmeConfig, fit_cl
+    from ..ana.nlme import NlmeConfig, NlmeMultiConfig, fit_cl, fit_clvka
 
     params = task.params
-    fit = fit_cl(params.get("subjects", []), NlmeConfig(**params.get("config", {})),
+    # 两套配置类不通用：fit_cl 用 NlmeConfig（V 固定），fit_clvka 用 NlmeMultiConfig。
+    # 论文里常报 CL、V、Ka 三个典型值；只拟合 CL 时那两项对不上，
+    # 所以按 fit 参数选择是否一并估 V 与 Ka（默认仍是原来的单参数口径）。
+    if params.get("fit") == "clvka":
+        multi_config = NlmeMultiConfig(**params.get("config", {}))
+        multi = fit_clvka(params.get("subjects", []), multi_config,
+                          laplace=bool(params.get("laplace", False)),
+                          allow_experimental_foce=bool(params.get("allow_experimental_foce", False)))
+        return _result(task, {"cl": multi.cl, "v": multi.v, "ka": multi.ka,
+                              "ofv": multi.ofv, "converged": multi.converged,
+                              "experimental": getattr(multi, "experimental", False),
+                              "notes": getattr(multi, "notes", [])})
+    config = NlmeConfig(**params.get("config", {}))
+    fit = fit_cl(params.get("subjects", []), config,
                  laplace=bool(params.get("laplace", False)),
                  allow_experimental_foce=bool(params.get("allow_experimental_foce", False)))
     return _result(task, {"cl": fit.cl, "ofv": fit.ofv, "converged": fit.converged,
