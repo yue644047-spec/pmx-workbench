@@ -53,10 +53,11 @@ def test_只有一个受试者时退回NCA():
     assert outcome["data"]["mode"] == "nca"
 
 
-def test_没有群体字样时仍走NCA():
+def test_报的是CL_V_Ka就按群体模型走即使正文没写population():
+    """路径先看指标类型：报 CL/V/Ka 的人只有群体模型能给，措辞是次要线索。"""
     outcome = auto_reproduce(text=_report(population=False), registry=default_registry(),
                              project_id="admin")
-    assert outcome["data"]["mode"] == "nca"
+    assert outcome["data"]["mode"] == "nlme"
 
 
 def test_群体拟合对不上的指标进unmatched():

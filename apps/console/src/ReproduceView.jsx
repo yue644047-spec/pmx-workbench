@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Button, InlineNotification, Tag, TextArea } from "@carbon/react";
+import { Button, FileUploaderButton, InlineNotification, Tag, TextArea } from "@carbon/react";
 import { authHeaders } from "./api.js";
 
 
@@ -15,6 +15,29 @@ export default function ReproduceView({ projectId }) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [auto, setAuto] = useState(null);
+  const [pdf, setPdf] = useState(null);      // { name, base64 }：选的是 PDF 就走 PDF 通道
+
+  // 选文件：PDF 走文字层抽取，txt 直接读文本。两者都只把内容发给本机服务。
+  const pickFile = (file) => {
+    if (!file) return;
+    const reader = new FileReader();
+    const isPdf = file.name.toLowerCase().endsWith(".pdf");
+    reader.onload = () => {
+      if (isPdf) {
+        const base64 = String(reader.result).split(",")[1] || "";
+        setPdf({ name: file.name, base64 });
+      } else {
+        setPdf(null);
+        page_setText(String(reader.result || ""));
+      }
+    };
+    if (isPdf) reader.readAsDataURL(file);
+    else reader.readAsText(file, "utf-8");
+  };
+
+  function page_setText(value) {
+    setText(value);
+  }
 
   // 一键复现：把正文里的浓度表自己认出来，跑引擎、对齐指标、给结论或缺口。
   // 停下来时把 next_actions 原样显示，不替用户猜下一步。
@@ -24,10 +47,13 @@ export default function ReproduceView({ projectId }) {
     setAuto(null);
     setMode("一键复现");
     try {
+      const payload = pdf
+        ? { content_base64: pdf.base64, filename: pdf.name, project_id: projectId }
+        : { text, project_id: projectId };
       const res = await fetch("/api/v1/ai/reproduce/auto", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ text, project_id: projectId }),
+        body: JSON.stringify(payload),
       });
       const body = await res.json();
       if (!res.ok) throw new Error(`${body.code || res.status}：${body.detail || res.statusText}`);
@@ -79,7 +105,15 @@ export default function ReproduceView({ projectId }) {
           <Button size="sm" kind="secondary" disabled={busy} onClick={() => run(true)}>
             LLM 增强抽取
           </Button>
+          <FileUploaderButton labelText="上传报告（PDF / TXT）" size="sm" accept={[".pdf", ".txt"]}
+                              disabled={busy}
+                              onChange={(event) => pickFile(event.target.files?.[0])} />
         </div>
+        {pdf && (
+          <p className="pmx-muted">
+            已选：{pdf.name}（将走 PDF 文字层抽取；扫描件没有文字层会明确失败）
+          </p>
+        )}
       </section>
 
       {error && (

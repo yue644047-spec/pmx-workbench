@@ -53,6 +53,42 @@ def test_正文没有表时返回阻塞而不是硬凑(client):
     assert data["next_actions"]
 
 
+def _pdf_base64() -> str:
+    import base64
+    from io import BytesIO
+
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    text = pdf.beginText(50, 780)
+    text.setFont("Helvetica", 10)
+    for line in ("Population PK report: oral 300 mg",
+                 "Subject | Time (h) | Conc (mg/L)",
+                 "S1 | 0.5 | 9.28", "S1 | 1 | 8.61", "S1 | 2 | 7.41",
+                 "S1 | 4 | 5.49", "S1 | 8 | 3.01",
+                 "S2 | 0.5 | 9.31", "S2 | 1 | 8.55", "S2 | 2 | 7.38",
+                 "S2 | 4 | 5.44", "S2 | 8 | 2.97",
+                 "Reported: AUC_inf = 66.7 mg*h/L"):
+        text.textLine(line)
+    pdf.drawText(text)
+    pdf.showPage()
+    pdf.save()
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def test_直接上传PDF也能一键复现(client):
+    response = client.post(f"{BASE}/ai/reproduce/auto", headers={"X-User-Id": "admin"},
+                           json={"content_base64": _pdf_base64(),
+                                 "filename": "report.pdf"})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["data"]["rows"] == 10
+    assert data["status"] in ("done", "not_reproduced")
+    assert data["reproduction"]["computed"]["auc_inf"] > 0
+
+
 def test_一键复现会写审计(client, audit_reader):
     client.post(f"{BASE}/ai/reproduce/auto", headers={"X-User-Id": "admin"},
                 json={"text": REPORT})

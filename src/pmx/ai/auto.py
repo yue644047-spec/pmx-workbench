@@ -80,7 +80,18 @@ def auto_reproduce(*, text: str, registry: Any, project_id: str,
         notes = [f"剂量按 {dose:g} mg 处理（来自报告文本或数据表）"]
 
     subjects = _group_subjects(table.rows)
-    population = _looks_population(text) and len(subjects) >= 2 and len(table.rows) >= 6
+    # 路径选择先看「报告里报的是哪类指标」：报 CL/V/Ka 才适合群体拟合，
+    # 只报 AUC/Cmax 的硬套群体模型会一个指标都对不上。其次才看正文措辞。
+    reported = paper.reported
+    has_pk = any(name in ("cl", "v", "ka") for name in reported)
+    has_nca = any(name in ("auc_inf", "auc_last", "cmax", "half_life") for name in reported)
+    if has_pk and not has_nca:
+        population = True
+    elif has_nca and not has_pk:
+        population = False
+    else:
+        population = _looks_population(text)
+    population = population and len(subjects) >= 2 and len(table.rows) >= 6
     if population:
         outcome = _run_nlme(text=text, rows=table.rows, subjects=subjects,
                             registry=registry, dataset_ref=dataset_ref or "报告内嵌表",
